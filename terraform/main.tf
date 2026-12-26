@@ -1,0 +1,417 @@
+terraform {
+  required_version = ">= 1.5.0"
+  required_providers {
+    yandex = {
+      source  = "yandex-cloud/yandex"
+      version = ">= 0.259.0"
+    }
+    local = {
+      source  = "hashicorp/local"
+      version = ">= 2.4.0"
+    }
+    null = {
+      source  = "hashicorp/null"
+      version = ">= 3.2.0"
+    }
+  }
+}
+
+provider "yandex" {
+  folder_id = var.folder_id
+  zone      = var.zone
+}
+
+locals {
+  bucket_url          = "https://storage.yandexcloud.net/${var.bucket_name}"
+  ssh_public_key_clean = trimspace(replace(file(var.ssh_public_key_path), "\r\n", "\n"))
+  app_py_base64       = base64encode(replace(file("${path.module}/../backend/app.py"), "\r\n", "\n"))
+  index_html_rendered = replace(
+    replace(file("${path.module}/../frontend/index.html"), "\r\n", "\n"),
+    "__BUCKET_URL__",
+    local.bucket_url
+  )
+}
+
+data "yandex_compute_image" "ubuntu" {
+  family = "ubuntu-2404-lts"
+}
+
+# ---------- VPC ----------
+
+resource "yandex_vpc_network" "network" {
+  name = "media-library-network"
+}
+
+resource "yandex_vpc_subnet" "subnet" {
+  name           = "media-library-subnet"
+  zone           = var.zone
+  network_id     = yandex_vpc_network.network.id
+  v4_cidr_blocks = ["10.10.0.0/24"]
+}
+
+resource "yandex_vpc_security_group" "alb_sg" {
+  name       = "media-library-alb-sg"
+  network_id = yandex_vpc_network.network.id
+
+  ingress {
+    protocol       = "TCP"
+    description    = "HTTP from internet"
+    port           = 80
+    v4_cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    protocol          = "TCP"
+    description       = "ALB health checks"
+    from_port         = 0
+    to_port           = 65535
+    predefined_target = "loadbalancer_healthchecks"
+  }
+
+  egress {
+    protocol       = "ANY"
+    description    = "All egress"
+    v4_cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "yandex_vpc_security_group" "vm_sg" {
+  name       = "media-library-vm-sg"
+  network_id = yandex_vpc_network.network.id
+
+  ingress {
+    protocol       = "TCP"
+    description    = "HTTP from ALB subnet"
+    port           = 80
+    v4_cidr_blocks = ["10.10.0.0/24"]
+  }
+
+  ingress {
+    protocol          = "TCP"
+    description       = "Health checks from Yandex ALB"
+    port              = 80
+    predefined_target = "loadbalancer_healthchecks"
+  }
+
+  ingress {
+    protocol       = "TCP"
+    description    = "SSH port 22"
+    port           = 22
+    v4_cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    protocol       = "ANY"
+    description    = "All egress"
+    v4_cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+# ---------- IAM ----------
+
+resource "yandex_iam_service_account" "vm_sa" {
+  name = "media-library-vm-sa"
+}
+
+resource "yandex_resourcemanager_folder_iam_member" "vm_sa_monitoring" {
+  folder_id = var.folder_id
+  role      = "monitoring.editor"
+  member    = "serviceAccount:${yandex_iam_service_account.vm_sa.id}"
+}
+
+resource "yandex_iam_service_account" "function_sa" {
+  name        = "media-library-function-sa"
+  description = "SA for thumbnail Cloud Function"
+}
+
+resource "yandex_resourcemanager_folder_iam_member" "function_sa_storage" {
+  folder_id = var.folder_id
+  role      = "storage.editor"
+  member    = "serviceAccount:${yandex_iam_service_account.function_sa.id}"
+}
+
+resource "yandex_iam_service_account_static_access_key" "function_sa_key" {
+  service_account_id = yandex_iam_service_account.function_sa.id
+  description        = "Static key for function S3 access"
+}
+
+resource "yandex_iam_service_account" "trigger_sa" {
+  name        = "media-library-trigger-sa"
+  description = "SA for Object Storage trigger"
+}
+
+resource "yandex_resourcemanager_folder_iam_member" "trigger_sa_invoker" {
+  folder_id = var.folder_id
+  role      = "serverless.functions.invoker"
+  member    = "serviceAccount:${yandex_iam_service_account.trigger_sa.id}"
+}
+
+# ---------- Object Storage ----------
+
+resource "yandex_storage_bucket" "static" {
+  bucket        = var.bucket_name
+  folder_id     = var.folder_id
+  force_destroy = true
+
+  anonymous_access_flags {
+    read = true
+    list = false
+  }
+}
+
+resource "local_file" "index_html" {
+  filename = "${path.module}/index.rendered.html"
+  content  = local.index_html_rendered
+}
+
+resource "yandex_storage_object" "index" {
+  bucket       = yandex_storage_bucket.static.id
+  key          = "index.html"
+  source       = local_file.index_html.filename
+  content_type = "text/html; charset=utf-8"
+
+  depends_on = [local_file.index_html]
+}
+
+resource "yandex_storage_object" "style_css" {
+  bucket       = yandex_storage_bucket.static.id
+  key          = "style.css"
+  source       = "${path.module}/../frontend/style.css"
+  content_type = "text/css; charset=utf-8"
+}
+
+resource "yandex_storage_object" "app_js" {
+  bucket       = yandex_storage_bucket.static.id
+  key          = "app.js"
+  source       = "${path.module}/../frontend/app.js"
+  content_type = "application/javascript; charset=utf-8"
+}
+
+# Опционально: если пользователь положит постеры в frontend/ — они уедут в бакет.
+resource "yandex_storage_object" "poster1" {
+  count        = fileexists("${path.module}/../frontend/poster1.jpg") ? 1 : 0
+  bucket       = yandex_storage_bucket.static.id
+  key          = "poster1.jpg"
+  source       = "${path.module}/../frontend/poster1.jpg"
+  content_type = "image/jpeg"
+}
+
+resource "yandex_storage_object" "poster2" {
+  count        = fileexists("${path.module}/../frontend/poster2.jpg") ? 1 : 0
+  bucket       = yandex_storage_bucket.static.id
+  key          = "poster2.jpg"
+  source       = "${path.module}/../frontend/poster2.jpg"
+  content_type = "image/jpeg"
+}
+
+resource "yandex_storage_object" "function_zip" {
+  bucket       = yandex_storage_bucket.static.id
+  key          = "function.zip"
+  source       = "${path.module}/../cloud-function/function.zip"
+  content_type = "application/zip"
+
+  depends_on = [null_resource.build_function]
+}
+
+# ---------- Compute VM ----------
+
+resource "yandex_compute_instance" "vm" {
+  name        = "media-library-vm"
+  hostname    = "media-library-vm"
+  platform_id = "standard-v3" # Intel Ice Lake
+  zone        = var.zone
+
+  resources {
+    cores         = 2
+    memory        = 2  # Было 4 ГБ -> стало 2 ГБ
+    core_fraction = 20 # Гарантированная доля vCPU: 20% (было 100%)
+  }
+
+  boot_disk {
+    initialize_params {
+      image_id = data.yandex_compute_image.ubuntu.id
+      size     = 10            # Было 20 ГБ -> стало 10 ГБ
+      type     = "network-ssd" # Быстрый сетевой SSD
+    }
+  }
+
+  network_interface {
+    subnet_id          = yandex_vpc_subnet.subnet.id
+    nat                = true
+    security_group_ids = [yandex_vpc_security_group.vm_sg.id]
+  }
+
+  metadata = {
+    ssh-keys  = "vmadmin:${local.ssh_public_key_clean}"
+    user-data = templatefile("${path.module}/cloud-init.yaml.tftpl", {
+      ssh_public_key = local.ssh_public_key_clean
+      bucket_name    = var.bucket_name
+      app_py_base64  = local.app_py_base64
+    })
+  }
+
+  service_account_id = yandex_iam_service_account.vm_sa.id
+
+  scheduling_policy {
+    preemptible = true # Обычная непрерываемая ВМ (если нужно ещё дешевле на ~70%, можно поставить true, но раз в 24ч она перезагрузится)
+  }
+}
+
+# ---------- ALB ----------
+
+resource "yandex_alb_target_group" "vm_group" {
+  name = "media-library-vm-target-group"
+
+  target {
+    subnet_id  = yandex_vpc_subnet.subnet.id
+    ip_address = yandex_compute_instance.vm.network_interface[0].ip_address
+  }
+}
+
+resource "yandex_alb_backend_group" "vm_backend" {
+  name = "media-library-backend-group"
+
+  http_backend {
+    name             = "vm-http-backend"
+    weight           = 1
+    port             = 80
+    target_group_ids = [yandex_alb_target_group.vm_group.id]
+
+    load_balancing_config {
+      panic_threshold = 50
+    }
+
+    healthcheck {
+      timeout             = "5s"
+      interval            = "10s"
+      healthy_threshold   = 3
+      unhealthy_threshold = 3
+      http_healthcheck {
+        path = "/health"
+      }
+    }
+  }
+}
+
+resource "yandex_alb_http_router" "router" {
+  name = "media-library-router"
+}
+
+resource "yandex_alb_virtual_host" "vhost" {
+  name           = "media-library-vhost"
+  http_router_id = yandex_alb_http_router.router.id
+
+  route {
+    name = "all"
+    http_route {
+      http_route_action {
+        backend_group_id = yandex_alb_backend_group.vm_backend.id
+      }
+    }
+  }
+}
+
+resource "yandex_alb_load_balancer" "alb" {
+  name               = "media-library-alb"
+  description        = "ALB for media library"
+  network_id         = yandex_vpc_network.network.id
+  security_group_ids = [yandex_vpc_security_group.alb_sg.id]
+
+  allocation_policy {
+    location {
+      zone_id   = var.zone
+      subnet_id = yandex_vpc_subnet.subnet.id
+    }
+  }
+
+  listener {
+    name = "http-listener"
+
+    endpoint {
+      address {
+        external_ipv4_address {
+        }
+      }
+      ports = [80]
+    }
+
+    http {
+      handler {
+        http_router_id = yandex_alb_http_router.router.id
+      }
+    }
+  }
+}
+
+# ---------- Serverless: сборка ZIP + функция + триггер ----------
+
+resource "null_resource" "build_function" {
+  triggers = {
+    handler_hash = filemd5("${path.module}/../cloud-function/handler.py")
+    req_hash     = filemd5("${path.module}/../cloud-function/requirements.txt")
+    build_hash   = filemd5("${path.module}/../cloud-function/build.sh")
+  }
+
+  provisioner "local-exec" {
+    working_dir = "${path.module}/../cloud-function"
+    command     = "bash build.sh"
+  }
+}
+
+resource "terraform_data" "function_hash" {
+  input = filesha256("${path.module}/../cloud-function/function.zip")
+
+  depends_on = [null_resource.build_function]
+}
+
+resource "yandex_function" "thumbnail_handler" {
+  name               = "media-library-thumbnail-handler"
+  description        = "Generates thumb_<name> and meta_<name>.json on poster upload"
+  user_hash          = filesha256("${path.module}/../cloud-function/handler.py")
+  runtime            = "python311"
+  entrypoint         = "handler.handler"
+  memory             = "256"
+  execution_timeout  = "30"
+  service_account_id = yandex_iam_service_account.function_sa.id
+
+  environment = {
+    BUCKET_NAME           = var.bucket_name
+    AWS_ACCESS_KEY_ID     = yandex_iam_service_account_static_access_key.function_sa_key.access_key
+    AWS_SECRET_ACCESS_KEY = yandex_iam_service_account_static_access_key.function_sa_key.secret_key
+  }
+
+  package {
+    bucket_name = yandex_storage_bucket.static.id
+    object_name = yandex_storage_object.function_zip.key
+    sha_256     = terraform_data.function_hash.output
+  }
+
+  depends_on = [
+    null_resource.build_function,
+    yandex_storage_object.function_zip,
+    yandex_resourcemanager_folder_iam_member.function_sa_storage,
+  ]
+}
+
+resource "yandex_function_trigger" "poster_upload" {
+  name        = "media-library-poster-trigger"
+  description = "Trigger thumbnail function on poster upload"
+
+  object_storage {
+    bucket_id    = yandex_storage_bucket.static.id
+    prefix       = "poster"
+    create       = true
+    batch_cutoff = "10"
+    batch_size   = "10"
+  }
+
+  function {
+    id                 = yandex_function.thumbnail_handler.id
+    service_account_id = yandex_iam_service_account.trigger_sa.id
+  }
+
+  depends_on = [
+    yandex_function.thumbnail_handler,
+    yandex_resourcemanager_folder_iam_member.trigger_sa_invoker,
+  ]
+}

@@ -1,0 +1,4 @@
+folder_id           = "b1gxxxxxxxxxxxxxxxxx"
+zone                = "ru-central1-a"
+ssh_public_key_path = "~/.ssh/id_ed25519.pub"
+bucket_name         = "media-library-unique-yourname"

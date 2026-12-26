@@ -1,0 +1,97 @@
+#cloud-config
+disable_root: true
+ssh_pwauth: false
+allow_public_ssh_keys: false
+
+users:
+  - name: vmadmin
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: 'ALL=(ALL) NOPASSWD:ALL'
+    ssh_authorized_keys:
+      - ${jsonencode(trimspace(ssh_public_key))}
+
+package_update: true
+packages:
+  - python3
+  - python3-venv
+  - python3-pip
+  - nginx
+  - curl
+
+write_files:
+  - path: /opt/media-backend/app.py
+    encoding: b64
+    content: "${app_py_base64}"
+    permissions: '0644'
+
+  - path: /opt/media-backend/requirements.txt
+    content: |
+      Flask==3.0.3
+      flask-cors==4.0.1
+      gunicorn==22.0.0
+    permissions: '0644'
+
+  - path: /etc/systemd/system/media-backend.service
+    content: |
+      [Unit]
+      Description=Media Library Flask Backend
+      After=network.target
+
+      [Service]
+      Type=simple
+      WorkingDirectory=/opt/media-backend
+      Environment="BUCKET_NAME=${bucket_name}"
+      Environment="DB_PATH=/opt/media-backend/data/media.db"
+      ExecStart=/opt/media-backend/venv/bin/gunicorn --bind 127.0.0.1:5000 --workers 2 app:app
+      Restart=always
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+    permissions: '0644'
+
+  - path: /etc/nginx/sites-available/media-library
+    content: |
+      server {
+          listen 80 default_server;
+          server_name _;
+
+          client_max_body_size 10m;
+
+          location = /health {
+              proxy_pass http://127.0.0.1:5000;
+              proxy_set_header Host $host;
+              proxy_set_header X-Real-IP $remote_addr;
+          }
+
+          location /api/ {
+              proxy_pass http://127.0.0.1:5000;
+              proxy_set_header Host $host;
+              proxy_set_header X-Real-IP $remote_addr;
+              proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              proxy_set_header X-Forwarded-Proto $scheme;
+          }
+
+          location = / {
+              resolver 8.8.8.8 1.1.1.1 valid=300s;
+              set $s3_host "storage.yandexcloud.net";
+              proxy_pass https://$s3_host/${bucket_name}/index.html;
+              proxy_set_header Host $s3_host;
+              proxy_ssl_server_name on;
+              proxy_ssl_name $s3_host;
+              proxy_ssl_protocols TLSv1.2 TLSv1.3;
+          }
+      }
+    permissions: '0644'
+
+runcmd:
+  - mkdir -p /opt/media-backend/data
+  - python3 -m venv /opt/media-backend/venv
+  - /opt/media-backend/venv/bin/pip install --no-cache-dir -r /opt/media-backend/requirements.txt
+  - rm -f /etc/nginx/sites-enabled/default
+  - ln -sf /etc/nginx/sites-available/media-library /etc/nginx/sites-enabled/media-library
+  - nginx -t
+  - systemctl daemon-reload
+  - systemctl enable media-backend nginx
+  - systemctl restart media-backend nginx
