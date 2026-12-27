@@ -40,3 +40,28 @@ terraform output -raw alb_public_ip
 terraform output -raw vm_public_ip
 terraform output -raw bucket_url
 ``` 
+
+## Входные переменные Terraform (`variables.tf`)
+
+| Переменная | Описание | По умолчанию |
+|---|---|---|
+| `folder_id` | ID каталога Yandex Cloud | — (обязательно) |
+| `zone` | Зона доступности | `ru-central1-a` |
+| `ssh_public_key_path` | Путь к публичному SSH-ключу для ВМ | — (обязательно) |
+| `bucket_name` | Глобально уникальное имя бакета Object Storage | `media-library-demo-2025` |
+
+## Доступ к секретам и публикация артефактов
+- **Авторизация Terraform:** выполняется через токен/профиль `yc CLI` без хранения секретов в репозитории (`.tfvars`, `.tfstate`, ключи добавлены в `.gitignore`).
+- **Статика и код функции:** автоматически загружаются в бакет Object Storage ресурсами `yandex_storage_object` при выполнении `terraform apply`.
+
+## REST API (CRUD) и проверка работы
+- `GET /health` — проверка доступности бэкенда для ALB (`200 OK`)
+- `GET /api/items` — получить список всех записей медиатеки
+- `POST /api/items` — создать новую запись
+- `PUT /api/items/<id>` — обновить существующую запись
+- `DELETE /api/items/<id>` — удалить запись
+- `POST /api/items/<id>/check-thumb` — проверить наличие превью `thumb_<name>`, созданного Cloud Function
+
+## Мониторинг (Yandex Monium)
+- Настроен дашборд по метрикам `Application Load Balancer` (количество запросов, время ответа, ошибки `5xx`).
+- Настроен алерт с уведомлением при появлении ошибок `5xx` (проверен остановкой сервиса `media-backend` на ВМ).
