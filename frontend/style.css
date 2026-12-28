@@ -7,6 +7,7 @@
   --accent-hover: #4338ca;
   --border: #e2e8f0;
   --danger: #dc2626;
+  --danger-hover: #b91c1c;
   --ok-bg: #dcfce7;
   --ok-text: #166534;
   --pending-bg: #fef3c7;
@@ -21,16 +22,49 @@ body {
   background: var(--bg);
   color: var(--text);
   line-height: 1.5;
+  min-height: 100vh;
 }
+
+/* ================= HEADER ================= */
 
 .header {
   background: linear-gradient(135deg, #1e1b4b, #4f46e5);
   color: #fff;
-  padding: 28px 20px;
-  text-align: center;
+  padding: 20px 20px;
 }
-.header h1 { margin: 0 0 6px; font-size: 28px; }
-.header p { margin: 0; opacity: 0.85; font-size: 14px; }
+
+.header-inner {
+  max-width: 1100px;
+  margin: 0 auto;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.header h1 { margin: 0 0 4px; font-size: 26px; }
+.header p { margin: 0; opacity: 0.85; font-size: 13px; }
+
+.profile-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+  padding: 6px 8px 6px 14px;
+  font-size: 14px;
+}
+
+.profile-name { font-weight: 600; }
+
+.profile-box .btn {
+  background: rgba(255, 255, 255, 0.9);
+  color: #1e1b4b;
+}
+.profile-box .btn:hover { background: #fff; }
+
+/* ================= LAYOUT ================= */
 
 .container {
   max-width: 1100px;
@@ -49,6 +83,58 @@ body {
 }
 
 h2 { margin: 0 0 14px; font-size: 20px; }
+
+/* ================= AUTH ================= */
+
+.auth-card {
+  max-width: 460px;
+  margin: 40px auto;
+  padding: 24px 28px 28px;
+}
+
+.auth-tabs {
+  display: flex;
+  gap: 6px;
+  background: #eef2ff;
+  padding: 4px;
+  border-radius: 10px;
+  margin-bottom: 22px;
+}
+
+.auth-tab {
+  flex: 1;
+  border: none;
+  background: transparent;
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--muted);
+  cursor: pointer;
+  transition: 0.15s;
+}
+
+.auth-tab:hover { color: var(--text); }
+
+.auth-tab.active {
+  background: #fff;
+  color: var(--accent);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+
+.auth-form h2 {
+  font-size: 18px;
+  margin: 0 0 14px;
+}
+
+.auth-hint {
+  margin: 16px 0 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  text-align: center;
+}
+
+/* ================= FORMS ================= */
 
 .grid {
   display: grid;
@@ -81,7 +167,55 @@ input:focus, select:focus, textarea:focus {
   border-color: transparent;
 }
 
+textarea { resize: vertical; }
+
 .actions { display: flex; gap: 10px; }
+
+/* ================= POSTER UPLOAD ================= */
+
+.poster-upload {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.poster-upload-label {
+  margin-bottom: 0;
+}
+
+.poster-upload-label input[type="file"] {
+  padding: 6px 8px;
+  background: #f8fafc;
+  cursor: pointer;
+}
+
+.poster-preview-box {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: #f8fafc;
+}
+
+.poster-preview-box img {
+  width: 96px;
+  height: 96px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #e2e8f0;
+}
+
+.hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* ================= BUTTONS ================= */
 
 .btn {
   cursor: pointer;
@@ -92,14 +226,23 @@ input:focus, select:focus, textarea:focus {
   font-size: 14px;
   transition: 0.15s;
 }
+
 .btn.primary { background: var(--accent); color: #fff; }
 .btn.primary:hover { background: var(--accent-hover); }
 .btn.secondary { background: #e2e8f0; color: var(--text); }
 .btn.secondary:hover { background: #cbd5e1; }
 .btn.danger { background: var(--danger); color: #fff; }
+.btn.danger:hover { background: var(--danger-hover); }
 .btn.small { padding: 6px 10px; font-size: 12px; }
 
+.btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .hidden { display: none !important; }
+
+/* ================= CATALOG ================= */
 
 .section-head {
   display: flex;
@@ -110,7 +253,7 @@ input:focus, select:focus, textarea:focus {
 
 .items-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 16px;
 }
 
@@ -122,17 +265,23 @@ input:focus, select:focus, textarea:focus {
   flex-direction: column;
   gap: 10px;
   background: #fafbff;
+  transition: box-shadow 0.15s, transform 0.15s;
+}
+
+.item-card:hover {
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
+  transform: translateY(-1px);
 }
 
 .posters {
   display: flex;
   gap: 10px;
-  align-items: center;
+  align-items: stretch;
 }
 
 .poster-box {
-  width: 110px;
-  height: 80px;
+  flex: 1;
+  height: 120px;
   border-radius: 8px;
   overflow: hidden;
   background: #e2e8f0;
@@ -142,8 +291,29 @@ input:focus, select:focus, textarea:focus {
   font-size: 11px;
   color: var(--muted);
   flex-shrink: 0;
+  position: relative;
 }
-.poster-box img { width: 100%; height: 100%; object-fit: cover; }
+
+.poster-box img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.poster-box .poster-tag {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  background: rgba(15, 23, 42, 0.7);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+}
 
 .badge {
   display: inline-block;
@@ -152,6 +322,7 @@ input:focus, select:focus, textarea:focus {
   font-size: 11px;
   font-weight: 700;
 }
+
 .badge.ok { background: var(--ok-bg); color: var(--ok-text); }
 .badge.pending { background: var(--pending-bg); color: var(--pending-text); }
 
@@ -159,6 +330,24 @@ input:focus, select:focus, textarea:focus {
 .item-meta { font-size: 13px; color: var(--muted); }
 .item-review { font-size: 13px; margin: 0; }
 
-.item-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; }
+.item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: auto;
+}
 
-.empty { color: var(--muted); text-align: center; padding: 24px; }
+.empty {
+  color: var(--muted);
+  text-align: center;
+  padding: 24px;
+}
+
+/* ================= RESPONSIVE ================= */
+
+@media (max-width: 640px) {
+  .header-inner { flex-direction: column; align-items: flex-start; }
+  .auth-card { padding: 20px; margin: 20px auto; }
+  .posters { flex-direction: column; }
+  .poster-box { height: 160px; }
+}

@@ -1,25 +1,57 @@
-.terraform/
+# ---------- Terraform ----------
 *.tfstate
 *.tfstate.*
-*.tfvars
-!terraform.tfvars.example
-.env
-media.db
-data/
-__pycache__/
-*.pyc
-*.zip
-.DS_Store
+*.tfstate.backup
+.terraform/
+.terraform.lock.hcl
+terraform.tfvars
+*.auto.tfvars
+crash.log
+crash.*.log
 
-# Временные файлы вашего проекта
+# ---------- Terraform-артефакты ----------
 terraform/index.rendered.html
-cloud-function/build/
-venv/
-.venv/
+**/index.rendered.html
 
-# Логи, ключи и секреты
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---------- Данные и БД ----------
+backend/data/
+*.db
+*.sqlite
+*.sqlite3
+
+# ---------- Cloud Function ----------
+cloud-function/build/
+cloud-function/function.zip
+
+# ---------- IDE / OS ----------
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ---------- Логи ----------
 *.log
+logs/
+
+# ---------- Секреты ----------
 *.pem
 *.key
-*cloud-key*
-authorized_key.json
+!*.pub
+.env
+.env.*
+secrets/

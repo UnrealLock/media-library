@@ -2,17 +2,53 @@ import os
 import sqlite3
 import urllib.request
 import urllib.error
+import uuid
+import json
 from datetime import datetime
-from flask import Flask, request, jsonify
+from functools import wraps
+
+import boto3
+from botocore.client import Config
+from flask import Flask, request, jsonify, session
 from flask_cors import CORS
+from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
-CORS(app)
+app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-key-change-in-production")
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+
+CORS(app, supports_credentials=True)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "data", "media.db"))
 BUCKET_NAME = os.environ.get("BUCKET_NAME", "media-library-bucket")
+S3_ENDPOINT = "https://storage.yandexcloud.net"
 
+ALLOWED_EXTENSIONS = (".jpg", ".jpeg", ".png")
+
+
+def get_s3_client():
+    return boto3.client(
+        "s3",
+        endpoint_url=S3_ENDPOINT,
+        aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
+        aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
+        config=Config(signature_version="s3v4"),
+    )
+
+def get_json_body():
+    """
+    Надёжно достаёт JSON из тела запроса, даже если Content-Type
+    потерялся при проксировании через API Gateway.
+    """
+    raw = request.get_data(as_text=True) or ""
+    if raw:
+        try:
+            return json.loads(raw)
+        except Exception:
+            pass
+    return request.get_json(silent=True) or {}
 
 def get_db():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -25,13 +61,24 @@ def init_db():
     conn = get_db()
     conn.execute(
         """
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS items (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER REFERENCES users(id),
             title TEXT NOT NULL,
             category TEXT NOT NULL,
             rating REAL DEFAULT 0,
             review TEXT DEFAULT '',
-            poster_file TEXT DEFAULT 'poster1.jpg',
+            poster_file TEXT DEFAULT '',
             poster_url TEXT DEFAULT '',
             thumb_url TEXT DEFAULT '',
             processing_status TEXT DEFAULT 'pending',
@@ -39,6 +86,13 @@ def init_db():
         )
         """
     )
+
+    # Миграция старой БД: добавляем колонку user_id, если её нет
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(items)").fetchall()]
+    if "user_id" not in cols:
+        conn.execute("ALTER TABLE items ADD COLUMN user_id INTEGER REFERENCES users(id)")
+        # Старые записи остаются с user_id = NULL и не будут видны никому.
+
     conn.commit()
     conn.close()
 
@@ -46,6 +100,7 @@ def init_db():
 def row_to_dict(row):
     return {
         "id": row["id"],
+        "user_id": row["user_id"],
         "title": row["title"],
         "category": row["category"],
         "rating": row["rating"],
@@ -56,6 +111,29 @@ def row_to_dict(row):
         "processing_status": row["processing_status"],
         "created_at": row["created_at"],
     }
+
+
+def compute_poster_url(poster_file):
+    if not poster_file:
+        return ""
+    return f"https://storage.yandexcloud.net/{BUCKET_NAME}/{poster_file}"
+
+
+def compute_thumb_key(poster_file):
+    """
+    Ключ превью в бакете:
+      posters/<uid>/<name>.<ext>   -> thumbnails/<uid>/<name>.jpg
+      poster1.jpg (legacy)         -> thumb_poster1.jpg
+    """
+    if not poster_file:
+        return ""
+    if poster_file.startswith("posters/"):
+        parts = poster_file.split("/")
+        if len(parts) >= 3:
+            user_id = parts[1]
+            base_name = os.path.splitext(parts[2])[0]
+            return f"thumbnails/{user_id}/{base_name}.jpg"
+    return f"thumb_{poster_file}"
 
 
 def validate_payload(data):
@@ -69,39 +147,152 @@ def validate_payload(data):
         return None, "rating должен быть числом"
     if rating < 0 or rating > 10:
         return None, "rating должен быть от 0 до 10"
-    poster_file = (data.get("poster_file") or "poster1.jpg").strip()
-    poster_url = (
-        f"https://storage.yandexcloud.net/{BUCKET_NAME}/{poster_file}"
-        if poster_file
-        else ""
-    )
+    poster_file = (data.get("poster_file") or "").strip()
+    if poster_file and ".." in poster_file:
+        return None, "Некорректный poster_file"
     return {
         "title": title,
         "category": category,
         "rating": rating,
         "review": (data.get("review") or "").strip(),
         "poster_file": poster_file,
-        "poster_url": poster_url,
+        "poster_url": compute_poster_url(poster_file),
     }, None
 
+
+def login_required(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        if "user_id" not in session:
+            return jsonify({"error": "Требуется вход"}), 401
+        return f(*args, **kwargs)
+    return wrapper
+
+
+# ---------- Health ----------
 
 @app.route("/health", methods=["GET"])
 def health():
     return jsonify({"status": "ok"}), 200
 
 
+# ---------- Auth ----------
+
+@app.route("/api/register", methods=["POST"])
+def register():
+    data = get_json_body()
+    app.logger.info(
+        "REGISTER ct=%r raw=%r data=%r",
+        request.headers.get("Content-Type"),
+        request.get_data(as_text=True),
+        data,
+    )
+    username = (data.get("username") or "").strip()
+    password = data.get("password") or ""
+
+    if len(username) < 3:
+        return jsonify({"error": "Логин должен быть не короче 3 символов"}), 400
+    if len(password) < 6:
+        return jsonify({"error": "Пароль должен быть не короче 6 символов"}), 400
+
+    conn = get_db()
+    try:
+        conn.execute(
+            "INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)",
+            (username, generate_password_hash(password), datetime.utcnow().isoformat()),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError:
+        return jsonify({"error": "Пользователь с таким логином уже существует"}), 409
+    finally:
+        conn.close()
+
+    return jsonify({"message": "Пользователь создан"}), 201
+
+
+@app.route("/api/login", methods=["POST"])
+def login():
+    data = get_json_body()
+    username = (data.get("username") or "").strip()
+    password = data.get("password") or ""
+
+    conn = get_db()
+    user = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+    conn.close()
+
+    if not user or not check_password_hash(user["password_hash"], password):
+        return jsonify({"error": "Неверный логин или пароль"}), 401
+
+    session["user_id"] = user["id"]
+    session["username"] = user["username"]
+    return jsonify({"id": user["id"], "username": user["username"]}), 200
+
+
+@app.route("/api/logout", methods=["POST"])
+def logout():
+    session.clear()
+    return jsonify({"message": "Выход выполнен"}), 200
+
+
+@app.route("/api/me", methods=["GET"])
+def me():
+    if "user_id" not in session:
+        return jsonify({"error": "Не авторизован"}), 401
+    return jsonify({"id": session["user_id"], "username": session.get("username")})
+
+
+# ---------- Upload poster ----------
+
+@app.route("/api/upload-poster", methods=["POST"])
+@login_required
+def upload_poster():
+    if "file" not in request.files:
+        return jsonify({"error": "Файл не выбран"}), 400
+    file = request.files["file"]
+    if not file.filename:
+        return jsonify({"error": "Файл не выбран"}), 400
+
+    ext = os.path.splitext(file.filename)[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        return jsonify({"error": "Допустимы только .jpg и .png"}), 400
+
+    content_type = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
+    key = f"posters/{session['user_id']}/{uuid.uuid4().hex}{ext}"
+
+    try:
+        s3 = get_s3_client()
+        s3.upload_fileobj(file, BUCKET_NAME, key, ExtraArgs={"ContentType": content_type})
+    except Exception as e:
+        return jsonify({"error": f"Ошибка загрузки в Object Storage: {e}"}), 500
+
+    return jsonify({
+        "key": key,
+        "url": f"https://storage.yandexcloud.net/{BUCKET_NAME}/{key}",
+    }), 201
+
+
+# ---------- Items CRUD ----------
+
 @app.route("/api/items", methods=["GET"])
+@login_required
 def list_items():
     conn = get_db()
-    rows = conn.execute("SELECT * FROM items ORDER BY id DESC").fetchall()
+    rows = conn.execute(
+        "SELECT * FROM items WHERE user_id = ? ORDER BY id DESC",
+        (session["user_id"],),
+    ).fetchall()
     conn.close()
     return jsonify([row_to_dict(r) for r in rows])
 
 
 @app.route("/api/items/<int:item_id>", methods=["GET"])
+@login_required
 def get_item(item_id):
     conn = get_db()
-    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM items WHERE id = ? AND user_id = ?",
+        (item_id, session["user_id"]),
+    ).fetchone()
     conn.close()
     if not row:
         return jsonify({"error": "Not found"}), 404
@@ -109,8 +300,9 @@ def get_item(item_id):
 
 
 @app.route("/api/items", methods=["POST"])
+@login_required
 def create_item():
-    data = request.get_json(silent=True) or {}
+    data = get_json_body()
     payload, err = validate_payload(data)
     if err:
         return jsonify({"error": err}), 400
@@ -119,10 +311,11 @@ def create_item():
     conn = get_db()
     cur = conn.execute(
         """
-        INSERT INTO items (title, category, rating, review, poster_file, poster_url, thumb_url, processing_status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, '', 'pending', ?)
+        INSERT INTO items (user_id, title, category, rating, review, poster_file, poster_url, thumb_url, processing_status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, '', 'pending', ?)
         """,
         (
+            session["user_id"],
             payload["title"],
             payload["category"],
             payload["rating"],
@@ -139,25 +332,25 @@ def create_item():
 
 
 @app.route("/api/items/<int:item_id>", methods=["PUT"])
+@login_required
 def update_item(item_id):
-    data = request.get_json(silent=True) or {}
+    data = get_json_body()
     payload, err = validate_payload(data)
     if err:
         return jsonify({"error": err}), 400
 
     conn = get_db()
-    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM items WHERE id = ? AND user_id = ?",
+        (item_id, session["user_id"]),
+    ).fetchone()
     if not row:
         conn.close()
         return jsonify({"error": "Not found"}), 404
 
-    # Если файл постера поменяли — сбрасываем превью обратно в pending
-    status = (
-        "pending"
-        if row["poster_file"] != payload["poster_file"]
-        else row["processing_status"]
-    )
-    thumb_url = "" if row["poster_file"] != payload["poster_file"] else row["thumb_url"]
+    poster_changed = row["poster_file"] != payload["poster_file"]
+    status = "pending" if poster_changed else row["processing_status"]
+    thumb_url = "" if poster_changed else row["thumb_url"]
 
     conn.execute(
         """
@@ -184,9 +377,13 @@ def update_item(item_id):
 
 
 @app.route("/api/items/<int:item_id>", methods=["DELETE"])
+@login_required
 def delete_item(item_id):
     conn = get_db()
-    cur = conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
+    cur = conn.execute(
+        "DELETE FROM items WHERE id = ? AND user_id = ?",
+        (item_id, session["user_id"]),
+    )
     conn.commit()
     conn.close()
     if cur.rowcount == 0:
@@ -195,25 +392,30 @@ def delete_item(item_id):
 
 
 @app.route("/api/items/<int:item_id>/check-thumb", methods=["POST"])
+@login_required
 def check_thumb(item_id):
-    """Проверяет наличие превью thumb_<poster_file> в публичном бакете,
-    созданного Serverless-функцией, и обновляет запись."""
     conn = get_db()
-    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM items WHERE id = ? AND user_id = ?",
+        (item_id, session["user_id"]),
+    ).fetchone()
     if not row:
         conn.close()
         return jsonify({"error": "Not found"}), 404
 
-    poster_file = row["poster_file"]
-    thumb_name = poster_file if poster_file.startswith("thumb_") else f"thumb_{poster_file}"
-    thumb_url = f"https://storage.yandexcloud.net/{BUCKET_NAME}/{thumb_name}"
+    thumb_key = compute_thumb_key(row["poster_file"])
+    if not thumb_key:
+        conn.close()
+        return jsonify({"error": "У записи нет постера"}), 400
+
+    thumb_url = f"https://storage.yandexcloud.net/{BUCKET_NAME}/{thumb_key}"
 
     exists = False
     try:
         req = urllib.request.Request(thumb_url, method="HEAD")
         with urllib.request.urlopen(req, timeout=3) as resp:
             exists = resp.status == 200
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError):
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ConnectionError):
         exists = False
 
     if exists:
@@ -225,13 +427,11 @@ def check_thumb(item_id):
 
     updated = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
     conn.close()
-    return jsonify(
-        {
-            "item": row_to_dict(updated),
-            "thumb_exists": exists,
-            "message": "Превью готово (Serverless)" if exists else "Превью ещё не готово",
-        }
-    )
+    return jsonify({
+        "item": row_to_dict(updated),
+        "thumb_exists": exists,
+        "message": "Превью готово (Serverless)" if exists else "Превью ещё не готово",
+    })
 
 
 init_db()

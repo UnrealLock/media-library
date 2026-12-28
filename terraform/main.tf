@@ -13,6 +13,10 @@ terraform {
       source  = "hashicorp/null"
       version = ">= 3.2.0"
     }
+    random = {
+      source  = "hashicorp/random"
+      version = ">= 3.5.0"
+    }
   }
 }
 
@@ -22,9 +26,9 @@ provider "yandex" {
 }
 
 locals {
-  bucket_url          = "https://storage.yandexcloud.net/${var.bucket_name}"
+  bucket_url           = "https://storage.yandexcloud.net/${var.bucket_name}"
   ssh_public_key_clean = trimspace(replace(file(var.ssh_public_key_path), "\r\n", "\n"))
-  app_py_base64       = base64encode(replace(file("${path.module}/../backend/app.py"), "\r\n", "\n"))
+  app_py_base64        = base64encode(replace(file("${path.module}/../backend/app.py"), "\r\n", "\n"))
   index_html_rendered = replace(
     replace(file("${path.module}/../frontend/index.html"), "\r\n", "\n"),
     "__BUCKET_URL__",
@@ -34,6 +38,11 @@ locals {
 
 data "yandex_compute_image" "ubuntu" {
   family = "ubuntu-2404-lts"
+}
+
+resource "random_password" "flask_secret" {
+  length  = 48
+  special = false
 }
 
 # ---------- VPC ----------
@@ -119,6 +128,18 @@ resource "yandex_resourcemanager_folder_iam_member" "vm_sa_monitoring" {
   member    = "serviceAccount:${yandex_iam_service_account.vm_sa.id}"
 }
 
+# Права на запись/чтение в Object Storage — для загрузки постеров из бэкенда
+resource "yandex_resourcemanager_folder_iam_member" "vm_sa_storage" {
+  folder_id = var.folder_id
+  role      = "storage.editor"
+  member    = "serviceAccount:${yandex_iam_service_account.vm_sa.id}"
+}
+
+resource "yandex_iam_service_account_static_access_key" "vm_sa_key" {
+  service_account_id = yandex_iam_service_account.vm_sa.id
+  description        = "Static key for VM backend to upload posters to Object Storage"
+}
+
 resource "yandex_iam_service_account" "function_sa" {
   name        = "media-library-function-sa"
   description = "SA for thumbnail Cloud Function"
@@ -157,6 +178,15 @@ resource "yandex_storage_bucket" "static" {
     read = true
     list = false
   }
+
+  # CORS: разрешаем браузеру читать объекты бакета с домена приложения
+  cors_rule {
+    allowed_origins = ["*"] # для учебного стенда; в проде указать домен ALB
+    allowed_methods = ["GET", "HEAD"]
+    allowed_headers = ["*"]
+    expose_headers  = ["ETag", "Content-Length", "Content-Type"]
+    max_age_seconds = 3000
+  }
 }
 
 resource "local_file" "index_html" {
@@ -187,7 +217,7 @@ resource "yandex_storage_object" "app_js" {
   content_type = "application/javascript; charset=utf-8"
 }
 
-# Опционально: если пользователь положит постеры в frontend/ — они уедут в бакет.
+# Legacy-постеры в корне бакета (для совместимости; новые постеры идут в posters/)
 resource "yandex_storage_object" "poster1" {
   count        = fileexists("${path.module}/../frontend/poster1.jpg") ? 1 : 0
   bucket       = yandex_storage_bucket.static.id
@@ -218,20 +248,20 @@ resource "yandex_storage_object" "function_zip" {
 resource "yandex_compute_instance" "vm" {
   name        = "media-library-vm"
   hostname    = "media-library-vm"
-  platform_id = "standard-v3" # Intel Ice Lake
+  platform_id = "standard-v3"
   zone        = var.zone
 
   resources {
     cores         = 2
-    memory        = 2  # Было 4 ГБ -> стало 2 ГБ
-    core_fraction = 20 # Гарантированная доля vCPU: 20% (было 100%)
+    memory        = 2
+    core_fraction = 20
   }
 
   boot_disk {
     initialize_params {
       image_id = data.yandex_compute_image.ubuntu.id
-      size     = 10            # Было 20 ГБ -> стало 10 ГБ
-      type     = "network-ssd" # Быстрый сетевой SSD
+      size     = 10
+      type     = "network-ssd"
     }
   }
 
@@ -242,19 +272,25 @@ resource "yandex_compute_instance" "vm" {
   }
 
   metadata = {
-    ssh-keys  = "vmadmin:${local.ssh_public_key_clean}"
+    ssh-keys = "vmadmin:${local.ssh_public_key_clean}"
     user-data = templatefile("${path.module}/cloud-init.yaml.tftpl", {
-      ssh_public_key = local.ssh_public_key_clean
-      bucket_name    = var.bucket_name
-      app_py_base64  = local.app_py_base64
+      ssh_public_key        = local.ssh_public_key_clean
+      bucket_name           = var.bucket_name
+      app_py_base64         = local.app_py_base64
+      aws_access_key_id     = yandex_iam_service_account_static_access_key.vm_sa_key.access_key
+      aws_secret_access_key = yandex_iam_service_account_static_access_key.vm_sa_key.secret_key
+      flask_secret_key      = random_password.flask_secret.result
     })
   }
 
   service_account_id = yandex_iam_service_account.vm_sa.id
 
   scheduling_policy {
-    preemptible = true # Обычная непрерываемая ВМ (если нужно ещё дешевле на ~70%, можно поставить true, но раз в 24ч она перезагрузится)
+    preemptible = true
   }
+
+  # Гарантируем, что права на Object Storage выданы до старта ВМ
+  depends_on = [yandex_resourcemanager_folder_iam_member.vm_sa_storage]
 }
 
 # ---------- ALB ----------
@@ -358,15 +394,15 @@ resource "null_resource" "build_function" {
   }
 }
 
-resource "terraform_data" "function_hash" {
-  input = filesha256("${path.module}/../cloud-function/function.zip")
-
-  depends_on = [null_resource.build_function]
-}
+# resource "terraform_data" "function_hash" {
+#   input = filesha256("${path.module}/../cloud-function/function.zip")
+#
+# depends_on = [null_resource.build_function]
+#}
 
 resource "yandex_function" "thumbnail_handler" {
   name               = "media-library-thumbnail-handler"
-  description        = "Generates thumb_<name> and meta_<name>.json on poster upload"
+  description        = "Generates square thumbnails and metadata for user posters"
   user_hash          = filesha256("${path.module}/../cloud-function/handler.py")
   runtime            = "python311"
   entrypoint         = "handler.handler"
@@ -383,7 +419,7 @@ resource "yandex_function" "thumbnail_handler" {
   package {
     bucket_name = yandex_storage_bucket.static.id
     object_name = yandex_storage_object.function_zip.key
-    sha_256     = terraform_data.function_hash.output
+    # sha_256     = terraform_data.function_hash.output
   }
 
   depends_on = [
@@ -395,14 +431,14 @@ resource "yandex_function" "thumbnail_handler" {
 
 resource "yandex_function_trigger" "poster_upload" {
   name        = "media-library-poster-trigger"
-  description = "Trigger thumbnail function on poster upload"
+  description = "Trigger thumbnail function on user poster upload"
 
   object_storage {
     bucket_id    = yandex_storage_bucket.static.id
-    prefix       = "poster"
+    prefix       = "posters/"
     create       = true
-    batch_cutoff = "10"
-    batch_size   = "10"
+    batch_cutoff = "1"
+    batch_size   = "1"
   }
 
   function {
