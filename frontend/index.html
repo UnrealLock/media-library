@@ -29,7 +29,6 @@
         <button id="tab-register" class="auth-tab" type="button">Регистрация</button>
       </div>
 
-      <!-- Вход -->
       <form id="login-form" class="auth-form">
         <h2>Вход в аккаунт</h2>
         <label>
@@ -45,7 +44,6 @@
         </div>
       </form>
 
-      <!-- Регистрация -->
       <form id="register-form" class="auth-form hidden">
         <h2>Создать аккаунт</h2>
         <label>
@@ -61,9 +59,7 @@
         </div>
       </form>
 
-      <p class="auth-hint">
-        После регистрации вы автоматически войдёте в аккаунт.
-      </p>
+      <p class="auth-hint">После регистрации вы автоматически войдёте в аккаунт.</p>
     </section>
 
     <!-- ================= APP ================= -->
@@ -99,7 +95,6 @@
             <textarea id="review" rows="2" placeholder="Короткое впечатление..."></textarea>
           </label>
 
-          <!-- Загрузка постера -->
           <div class="poster-upload">
             <label class="poster-upload-label">
               Постер (JPG или PNG, до 3 МБ)
@@ -107,12 +102,20 @@
             </label>
 
             <div id="poster-preview-box" class="poster-preview-box hidden">
-              <img id="poster-preview-img" alt="Предпросмотр постера" />
-              <button id="poster-clear-btn" class="btn secondary small" type="button">Убрать</button>
+              <div class="poster-preview-square" id="poster-preview-square">
+                <img id="poster-preview-img" alt="Предпросмотр постера" />
+              </div>
+              <div class="poster-preview-info">
+                <span id="poster-preview-status" class="hint">Область кадрирования выбрана</span>
+                <div class="poster-preview-actions">
+                  <button id="poster-edit-crop-btn" class="btn secondary small" type="button">Изменить область</button>
+                  <button id="poster-clear-btn" class="btn secondary small" type="button">Убрать</button>
+                </div>
+              </div>
             </div>
 
-            <p id="poster-hint" class="hint">
-              Если файл не выбран — постер не изменится (или останется пустым при создании).
+            <p class="hint">
+              Выбранная квадратная область будет вырезана Serverless-функцией и показана как превью 300×300.
             </p>
           </div>
 
@@ -132,8 +135,37 @@
       </section>
 
     </div>
-
   </main>
+
+  <!-- ================= CROP MODAL ================= -->
+  <div id="crop-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" id="crop-backdrop"></div>
+    <div class="modal-content crop-modal-content">
+      <div class="crop-header">
+        <h3>Выберите область превью</h3>
+        <button id="crop-close-x" class="btn secondary small" type="button">✕</button>
+      </div>
+
+      <div class="crop-stage-wrap">
+        <div id="crop-stage" class="crop-stage">
+          <img id="crop-img" class="crop-img" alt="Кадрирование" draggable="false" />
+          <div id="crop-box" class="crop-box"></div>
+        </div>
+      </div>
+
+      <div class="crop-controls">
+        <label class="crop-zoom-label">
+          Масштаб
+          <input type="range" id="crop-zoom" min="1" max="3" step="0.01" value="1" />
+        </label>
+        <div class="crop-actions">
+          <button id="crop-reset-btn" class="btn secondary small" type="button">Сбросить</button>
+          <button id="crop-cancel-btn" class="btn secondary" type="button">Отмена</button>
+          <button id="crop-apply-btn" class="btn primary" type="button">Применить</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <script src="__BUCKET_URL__/app.js"></script>
 </body>

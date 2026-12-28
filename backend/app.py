@@ -1,9 +1,9 @@
 import os
+import json
 import sqlite3
 import urllib.request
 import urllib.error
 import uuid
-import json
 from datetime import datetime
 from functools import wraps
 
@@ -17,6 +17,8 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-key-change-in-production")
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_HTTPONLY"] = True
+# Лимит для загрузки постеров (с учётом лимита API Gateway 3.5 МБ)
+app.config["MAX_CONTENT_LENGTH"] = 3 * 1024 * 1024
 
 CORS(app, supports_credentials=True)
 
@@ -37,11 +39,9 @@ def get_s3_client():
         config=Config(signature_version="s3v4"),
     )
 
+
 def get_json_body():
-    """
-    Надёжно достаёт JSON из тела запроса, даже если Content-Type
-    потерялся при проксировании через API Gateway.
-    """
+    """Надёжно достаёт JSON из тела, даже если Content-Type потерялся."""
     raw = request.get_data(as_text=True) or ""
     if raw:
         try:
@@ -49,6 +49,7 @@ def get_json_body():
         except Exception:
             pass
     return request.get_json(silent=True) or {}
+
 
 def get_db():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -86,13 +87,9 @@ def init_db():
         )
         """
     )
-
-    # Миграция старой БД: добавляем колонку user_id, если её нет
     cols = [r[1] for r in conn.execute("PRAGMA table_info(items)").fetchall()]
     if "user_id" not in cols:
         conn.execute("ALTER TABLE items ADD COLUMN user_id INTEGER REFERENCES users(id)")
-        # Старые записи остаются с user_id = NULL и не будут видны никому.
-
     conn.commit()
     conn.close()
 
@@ -120,11 +117,6 @@ def compute_poster_url(poster_file):
 
 
 def compute_thumb_key(poster_file):
-    """
-    Ключ превью в бакете:
-      posters/<uid>/<name>.<ext>   -> thumbnails/<uid>/<name>.jpg
-      poster1.jpg (legacy)         -> thumb_poster1.jpg
-    """
     if not poster_file:
         return ""
     if poster_file.startswith("posters/"):
@@ -181,12 +173,6 @@ def health():
 @app.route("/api/register", methods=["POST"])
 def register():
     data = get_json_body()
-    app.logger.info(
-        "REGISTER ct=%r raw=%r data=%r",
-        request.headers.get("Content-Type"),
-        request.get_data(as_text=True),
-        data,
-    )
     username = (data.get("username") or "").strip()
     password = data.get("password") or ""
 
@@ -241,7 +227,7 @@ def me():
     return jsonify({"id": session["user_id"], "username": session.get("username")})
 
 
-# ---------- Upload poster ----------
+# ---------- Upload poster with crop ----------
 
 @app.route("/api/upload-poster", methods=["POST"])
 @login_required
@@ -257,10 +243,39 @@ def upload_poster():
         return jsonify({"error": "Допустимы только .jpg и .png"}), 400
 
     content_type = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
-    key = f"posters/{session['user_id']}/{uuid.uuid4().hex}{ext}"
+    file_uuid = uuid.uuid4().hex
+    key = f"posters/{session['user_id']}/{file_uuid}{ext}"
+
+    # Координаты области кадрирования (нормализованные 0..1)
+    crop_data = {}
+    try:
+        cx1 = request.form.get("crop_x1")
+        cy1 = request.form.get("crop_y1")
+        cx2 = request.form.get("crop_x2")
+        cy2 = request.form.get("crop_y2")
+        if all(v is not None for v in (cx1, cy1, cx2, cy2)):
+            x1, y1, x2, y2 = map(float, (cx1, cy1, cx2, cy2))
+            x1, x2 = max(0.0, min(1.0, x1)), max(0.0, min(1.0, x2))
+            y1, y2 = max(0.0, min(1.0, y1)), max(0.0, min(1.0, y2))
+            if x2 > x1 and y2 > y1:
+                crop_data = {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
+    except (TypeError, ValueError):
+        crop_data = {}
 
     try:
         s3 = get_s3_client()
+
+        # ВАЖНО: сначала сохраняем crop-JSON, чтобы к моменту срабатывания
+        # триггера на posters/ функция гарантированно нашла координаты.
+        if crop_data:
+            crop_key = f"crops/{session['user_id']}/{file_uuid}.json"
+            s3.put_object(
+                Bucket=BUCKET_NAME,
+                Key=crop_key,
+                Body=json.dumps(crop_data),
+                ContentType="application/json",
+            )
+
         s3.upload_fileobj(file, BUCKET_NAME, key, ExtraArgs={"ContentType": content_type})
     except Exception as e:
         return jsonify({"error": f"Ошибка загрузки в Object Storage: {e}"}), 500
@@ -268,6 +283,7 @@ def upload_poster():
     return jsonify({
         "key": key,
         "url": f"https://storage.yandexcloud.net/{BUCKET_NAME}/{key}",
+        "thumb_key": compute_thumb_key(key),
     }), 201
 
 

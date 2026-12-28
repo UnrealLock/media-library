@@ -55,13 +55,8 @@ body {
   padding: 6px 8px 6px 14px;
   font-size: 14px;
 }
-
 .profile-name { font-weight: 600; }
-
-.profile-box .btn {
-  background: rgba(255, 255, 255, 0.9);
-  color: #1e1b4b;
-}
+.profile-box .btn { background: rgba(255, 255, 255, 0.9); color: #1e1b4b; }
 .profile-box .btn:hover { background: #fff; }
 
 /* ================= LAYOUT ================= */
@@ -100,7 +95,6 @@ h2 { margin: 0 0 14px; font-size: 20px; }
   border-radius: 10px;
   margin-bottom: 22px;
 }
-
 .auth-tab {
   flex: 1;
   border: none;
@@ -113,26 +107,14 @@ h2 { margin: 0 0 14px; font-size: 20px; }
   cursor: pointer;
   transition: 0.15s;
 }
-
 .auth-tab:hover { color: var(--text); }
-
 .auth-tab.active {
   background: #fff;
   color: var(--accent);
   box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
 }
-
-.auth-form h2 {
-  font-size: 18px;
-  margin: 0 0 14px;
-}
-
-.auth-hint {
-  margin: 16px 0 0;
-  font-size: 12.5px;
-  color: var(--muted);
-  text-align: center;
-}
+.auth-form h2 { font-size: 18px; margin: 0 0 14px; }
+.auth-hint { margin: 16px 0 0; font-size: 12.5px; color: var(--muted); text-align: center; }
 
 /* ================= FORMS ================= */
 
@@ -161,14 +143,11 @@ input, select, textarea {
   color: var(--text);
   background: #fff;
 }
-
 input:focus, select:focus, textarea:focus {
   outline: 2px solid var(--accent);
   border-color: transparent;
 }
-
 textarea { resize: vertical; }
-
 .actions { display: flex; gap: 10px; }
 
 /* ================= POSTER UPLOAD ================= */
@@ -179,11 +158,7 @@ textarea { resize: vertical; }
   gap: 10px;
   margin-bottom: 14px;
 }
-
-.poster-upload-label {
-  margin-bottom: 0;
-}
-
+.poster-upload-label { margin-bottom: 0; }
 .poster-upload-label input[type="file"] {
   padding: 6px 8px;
   background: #f8fafc;
@@ -193,27 +168,41 @@ textarea { resize: vertical; }
 .poster-preview-box {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 10px;
+  gap: 14px;
+  padding: 12px;
   border: 1px dashed var(--border);
   border-radius: 10px;
   background: #f8fafc;
 }
 
-.poster-preview-box img {
+.poster-preview-square {
   width: 96px;
   height: 96px;
-  object-fit: cover;
-  border-radius: 8px;
+  border-radius: 10px;
+  overflow: hidden;
   border: 1px solid var(--border);
   background: #e2e8f0;
+  flex-shrink: 0;
+}
+.poster-preview-square img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 
-.hint {
-  margin: 0;
-  font-size: 12px;
-  color: var(--muted);
+.poster-preview-info {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
+.poster-preview-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hint { margin: 0; font-size: 12px; color: var(--muted); }
 
 /* ================= BUTTONS ================= */
 
@@ -226,7 +215,6 @@ textarea { resize: vertical; }
   font-size: 14px;
   transition: 0.15s;
 }
-
 .btn.primary { background: var(--accent); color: #fff; }
 .btn.primary:hover { background: var(--accent-hover); }
 .btn.secondary { background: #e2e8f0; color: var(--text); }
@@ -234,11 +222,7 @@ textarea { resize: vertical; }
 .btn.danger { background: var(--danger); color: #fff; }
 .btn.danger:hover { background: var(--danger-hover); }
 .btn.small { padding: 6px 10px; font-size: 12px; }
-
-.btn:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
+.btn:disabled { opacity: 0.6; cursor: not-allowed; }
 
 .hidden { display: none !important; }
 
@@ -253,7 +237,7 @@ textarea { resize: vertical; }
 
 .items-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
   gap: 16px;
 }
 
@@ -267,50 +251,42 @@ textarea { resize: vertical; }
   background: #fafbff;
   transition: box-shadow 0.15s, transform 0.15s;
 }
-
 .item-card:hover {
   box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
   transform: translateY(-1px);
 }
 
-.posters {
-  display: flex;
-  gap: 10px;
-  align-items: stretch;
-}
-
-.poster-box {
-  flex: 1;
-  height: 120px;
-  border-radius: 8px;
+/* В каталоге показываем ТОЛЬКО превью от Serverless */
+.poster-single {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 10px;
   overflow: hidden;
   background: #e2e8f0;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 11px;
   color: var(--muted);
-  flex-shrink: 0;
+  font-size: 12px;
   position: relative;
+  border: 1px solid var(--border);
 }
-
-.poster-box img {
+.poster-single img {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
 }
-
-.poster-box .poster-tag {
+.poster-single .poster-tag {
   position: absolute;
-  top: 4px;
-  left: 4px;
-  background: rgba(15, 23, 42, 0.7);
+  top: 6px;
+  left: 6px;
+  background: rgba(79, 70, 229, 0.9);
   color: #fff;
   font-size: 10px;
   font-weight: 700;
-  padding: 2px 6px;
-  border-radius: 4px;
+  padding: 3px 7px;
+  border-radius: 5px;
   text-transform: uppercase;
   letter-spacing: 0.3px;
 }
@@ -321,8 +297,8 @@ textarea { resize: vertical; }
   border-radius: 999px;
   font-size: 11px;
   font-weight: 700;
+  align-self: flex-start;
 }
-
 .badge.ok { background: var(--ok-bg); color: var(--ok-text); }
 .badge.pending { background: var(--pending-bg); color: var(--pending-text); }
 
@@ -343,11 +319,129 @@ textarea { resize: vertical; }
   padding: 24px;
 }
 
+/* ================= CROP MODAL ================= */
+
+.modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.modal-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.65);
+  backdrop-filter: blur(2px);
+}
+
+.modal-content {
+  position: relative;
+  background: #fff;
+  border-radius: 14px;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.35);
+  max-width: 520px;
+  width: 100%;
+  padding: 18px 20px 20px;
+  z-index: 1;
+}
+
+.crop-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.crop-header h3 { margin: 0; font-size: 17px; }
+
+.crop-stage-wrap {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 14px;
+}
+
+.crop-stage {
+  position: relative;
+  width: 380px;
+  height: 380px;
+  max-width: 100%;
+  background: #0f172a;
+  border-radius: 10px;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+}
+
+.crop-img {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+  max-width: none;
+}
+
+.crop-box {
+  position: absolute;
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.55);
+  border-radius: 4px;
+  pointer-events: none;
+}
+.crop-box::before,
+.crop-box::after {
+  content: "";
+  position: absolute;
+  border-color: rgba(255, 255, 255, 0.45);
+  border-style: dashed;
+  border-width: 0;
+}
+.crop-box::before {
+  left: 33.33%;
+  top: 0;
+  bottom: 0;
+  border-left-width: 1px;
+}
+.crop-box::after {
+  left: 66.66%;
+  top: 0;
+  bottom: 0;
+  border-left-width: 1px;
+}
+
+.crop-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.crop-zoom-label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 0;
+}
+.crop-zoom-label input[type="range"] {
+  padding: 0;
+  accent-color: var(--accent);
+}
+
+.crop-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 /* ================= RESPONSIVE ================= */
 
 @media (max-width: 640px) {
   .header-inner { flex-direction: column; align-items: flex-start; }
   .auth-card { padding: 20px; margin: 20px auto; }
-  .posters { flex-direction: column; }
-  .poster-box { height: 160px; }
+  .crop-stage { width: 300px; height: 300px; }
 }
