@@ -2,7 +2,46 @@
 
 Учебный проект: веб-приложение для ведения личной медиатеки (книги, фильмы, сериалы) с
 CRUD-операциями, регистрацией пользователей, загрузкой постеров в Object Storage,
-Serverless-обработкой превью, балансировщиком нагрузки и мониторингом в Yandex Cloud.
+Serverless-обработкой превью (кадрирование и генерация 300×300), балансировщиком нагрузки,
+API Gateway и мониторингом в Yandex Cloud.
+
+---
+
+## Архитектура и потоки запросов
+
+```text
+Клиент (браузер)
+    │  HTTPS
+    ▼
+Yandex API Gateway (media-proxy)
+    │  HTTP-проксирование (проброс Cookie и Content-Type)
+    ▼
+Yandex Application Load Balancer (ALB)
+    │  healthcheck GET /health
+    ▼
+ВМ media-library-vm (Ubuntu 24.04, 10.10.0.x)
+    ├── nginx :80
+    │     ├── /             → проксирует index.html из Object Storage
+    │     ├── /api/*        → проксирует в gunicorn 127.0.0.1:5000
+    │     └── /health       → проксирует в gunicorn
+    └── gunicorn (Flask) :5000
+          ├── SQLite (/opt/media-backend/data/media.db) — пользователи и записи
+          ├── Yandex Object Storage:
+          │     ├── posters/<uid>/<uuid>.<ext>      — оригиналы постеров
+          │     ├── crops/<uid>/<uuid>.json         — координаты кадрирования
+          │     ├── thumbnails/<uid>/<uuid>.jpg     — превью 300×300
+          │     └── meta/<uid>/<uuid>.json          — метаданные обработки
+          └── Yandex Cloud Function (триггер на posters/)
+                └── вырезает выбранную область, масштабирует в 300×300, рисует бейдж SF 300x300
+```
+
+**Путь пользовательского запроса:**
+1. Браузер обращается к API Gateway по HTTPS.
+2. API Gateway проксирует запрос на публичный IP ALB.
+3. ALB проверяет здоровье бэкенда по `/health` и направляет трафик в target-группу (ВМ).
+4. nginx на ВМ отдаёт `index.html` из бакета (через прокси на `storage.yandexcloud.net`) либо передаёт `/api/*` в gunicorn.
+5. Flask валидирует сессию (cookie), работает с SQLite и Object Storage.
+6. При загрузке постера в `posters/` срабатывает триггер Object Storage → Cloud Function, которая читает `crops/...json`, вырезает выделенную область, создаёт квадратное превью 300×300 с бейджем `SF 300x300` и сохраняет его в `thumbnails/`.
 
 ---
 
@@ -10,13 +49,14 @@ Serverless-обработкой превью, балансировщиком н�
 
 | Компонент | Технология | Версия |
 |---|---|---|
-| Backend | Python + Flask + Gunicorn | Python 3.11, Flask 3.0.3, Gunicorn 22.0.0 |
+| Backend | Python + Flask + Gunicorn | Python 3.11, Flask 3.0.3, Werkzeug 3.0.3, Gunicorn 22.0.0 |
 | БД | SQLite | 3 (встроена в Python) |
 | Frontend | Vanilla JS + HTML + CSS | — |
-| Serverless | Yandex Cloud Functions (Python 3.11) | runtime `python311`, Pillow 10.4.0 |
-| Хранилище | Yandex Object Storage (S3-совместимое) | — |
+| Serverless | Yandex Cloud Functions | runtime `python311`, Pillow 10.4.0, boto3 1.34.144 |
+| Хранилище | Yandex Object Storage (S3) | — |
 | Инфраструктура | Terraform | ≥ 1.5.0, провайдер `yandex-cloud/yandex` ≥ 0.259.0 |
 | Балансировщик | Yandex Application Load Balancer (ALB) | — |
+| API Gateway | Yandex API Gateway | OpenAPI 3.0 (HTTP-интеграция) |
 | Сеть | Yandex VPC | — |
 | Мониторинг | Yandex Monium | — |
 
@@ -24,74 +64,199 @@ Serverless-обработкой превью, балансировщиком н�
 
 ## Структура проекта
 
-```
+```text
 media-library/
 ├── backend/
-│   ├── app.py                 # Flask-приложение (CRUD + auth + upload)
-│   ├── requirements.txt       # Python-зависимости
-│   └── Dockerfile             # (опционально, для локального запуска в контейнере)
+│   ├── app.py                 # Flask: auth, CRUD, upload-poster, check-thumb
+│   ├── requirements.txt
+│   └── Dockerfile             # опционально для локального запуска
 ├── frontend/
-│   ├── index.html             # Шаблон с плейсхолдером __BUCKET_URL__
-│   ├── app.js                 # Логика: auth, CRUD, загрузка постеров, отрисовка
-│   ├── style.css              # Стили
-│   ├── poster1.jpg, poster2.jpg  # Legacy-постеры (кладутся в корень бакета)
+│   ├── index.html             # шаблон с __BUCKET_URL__, модалка кадрирования
+│   ├── app.js                 # auth, CRUD, кроппер, превью
+│   ├── style.css
+│   └── poster1.jpg, poster2.jpg
 ├── cloud-function/
-│   ├── handler.py             # Serverless-функция: квадратное превью 300×300 + meta.json
-│   ├── requirements.txt       # boto3, Pillow
-│   └── build.sh               # Сборка function.zip (Linux x86_64, Python 3.11)
+│   ├── handler.py             # вырезает crop, делает 300×300, рисует SF 300x300
+│   ├── requirements.txt
+│   └── build.sh               # сборка function.zip
 ├── terraform/
-│   ├── main.tf                # VPC, IAM, ВМ, бакет, ALB, функция, триггер, CORS
-│   ├── variables.tf           # Входные переменные
-│   ├── terraform.tfvars       # Значения переменных (не коммитится!)
-│   ├── outputs.tf             # Выходные значения
-│   └── cloud-init.yaml.tftpl  # Шаблон cloud-init для ВМ (nginx + gunicorn + Flask)
+│   ├── main.tf                # VPC, IAM, ВМ, бакет, ALB, функция, API Gateway
+│   ├── variables.tf
+│   ├── terraform.tfvars       # НЕ коммитится
+│   ├── outputs.tf
+│   └── cloud-init.yaml.tftpl
 ├── .gitignore
 └── README.md
 ```
 
 ---
 
-## Требования к окружению
+## Развёртывание с нуля
 
-- **Terraform** ≥ 1.5.0
-- **Yandex Cloud CLI** (`yc`) — для `yc login` и получения IAM-токена
-  (Terraform использует его автоматически)
-- **Аккаунт Yandex Cloud** с активным платёжным аккаунтом и созданным folder
-- **SSH-ключ** (публичная часть) — путь указывается в `terraform.tfvars`
-- **Python 3.11** — только для локальной разработки бэкенда
-- **bash**, **zip** — для сборки `function.zip`
+### 1. Предварительные требования
 
-Проверка Terraform:
+**Аккаунт Yandex Cloud:**
+- Зарегистрированный аккаунт в Yandex Cloud.
+- Созданный каталог (folder) в консоли Yandex Cloud.
+- Достаточно прав, чтобы создавать сервисные аккаунты, IAM-ключи, VPC, ВМ, бакет, ALB, Cloud Functions и API Gateway (роль `editor` или `admin` на каталог).
 
+**Установленные инструменты:**
+- **Git** — для клонирования репозитория.
+- **Terraform** ≥ 1.5.0.
+- **Yandex Cloud CLI (`yc`)** — для авторизации и получения IAM-токена.
+- **Python 3.11+** и **pip** — для сборки Serverless-функции (`cloud-function/build.sh`).
+- **bash** и **zip** — для упаковки `function.zip`.
+- **ssh-keygen** (входит в OpenSSH) — для генерации SSH-ключа к ВМ.
+
+> Инструкции ниже даны для Linux, macOS и Windows через WSL. Если используете Windows без WSL, установите те же инструменты через winget/официальные установщики, а команды выполняйте в PowerShell с поправкой на синтаксис.
+
+---
+
+### 2. Установка инструментов
+
+#### Git
+
+Ubuntu/Debian/WSL:
+```bash
+sudo apt update
+sudo apt install -y git
+```
+
+macOS (через Homebrew):
+```bash
+brew install git
+```
+
+Проверка:
+```bash
+git --version
+```
+
+#### Terraform
+
+Ubuntu/Debian/WSL (официальный репозиторий HashiCorp):
+```bash
+sudo apt-get update && sudo apt-get install -y gnupg software-properties-common curl
+curl -fsSL https://apt.releases.hashicorp.com/gpg | sudo gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/hashicorp.list
+sudo apt update
+sudo apt install -y terraform
+```
+
+macOS:
+```bash
+brew tap hashicorp/tap
+brew install hashicorp/tap/terraform
+```
+
+Проверка:
 ```bash
 terraform version
 ```
+Должна быть версия **1.5.0 или выше**.
 
-Проверка Yandex Cloud CLI:
+#### Yandex Cloud CLI (`yc`)
 
+Linux / macOS / WSL:
+```bash
+curl -sSL https://storage.yandexcloud.net/yandexcloud-yc/install.sh | bash
+```
+
+После установки перезапустите терминал (или выполните `source ~/.bashrc`) и проверьте:
 ```bash
 yc version
+```
+
+#### Python 3.11+, pip, zip
+
+Ubuntu/Debian/WSL:
+```bash
+sudo apt update
+sudo apt install -y python3 python3-pip python3-venv zip
+python3 --version   # должно быть 3.11 или выше
+```
+
+> Если в системе Python ниже 3.11, `cloud-function/build.sh` всё равно умеет скачивать wheels под `--python-version 3.11`, но наличие `pip` и `zip` обязательно.
+
+---
+
+### 3. Первичная настройка Yandex Cloud CLI
+
+Если `yc` ещё не настроен, выполните пошагово:
+
+```bash
+yc init
+```
+
+CLI задаст вопросы:
+1. **Выберите способ авторизации** — обычно `OAuth token` (откроется браузер для входа в Yandex-аккаунт) или вход через федерацию, если она настроена.
+2. **Выберите облако (cloud)** — из списка ваших облаков.
+3. **Выберите каталог (folder)** — каталог, в котором будет разворачиваться проект.
+4. **Выберите зону доступности по умолчанию** — укажите `ru-central1-a` (совпадает с `zone` в `terraform.tfvars`).
+
+Проверьте, что настройки применились:
+```bash
 yc config list
+```
+
+Вы должны увидеть `cloud-id`, `folder-id`, `default-zone`. Если нужно поменять каталог позже:
+```bash
+yc config set folder-id <новый-folder-id>
+```
+
+Получите ID каталога — он понадобится в `terraform.tfvars`:
+```bash
+yc config get folder-id
+```
+
+Получите временный IAM-токен для Terraform (действует ~12 часов):
+```bash
+export YC_TOKEN=$(yc iam create-token)
+```
+
+> Terraform-провайдер `yandex` автоматически подхватывает переменную окружения `YC_TOKEN`. Если токен истечёт во время долгой работы, обновите его той же командой `export YC_TOKEN=$(yc iam create-token)`.
+
+---
+
+### 4. Подготовка SSH-ключа
+
+Если SSH-ключа ещё нет:
+```bash
+mkdir -p ~/.ssh
+ssh-keygen -t ed25519 -f ~/.ssh/media-library-key -C "media-library"
+```
+
+Появится два файла:
+- `~/.ssh/media-library-key` — приватный (никуда не копировать и не коммитить);
+- `~/.ssh/media-library-key.pub` — публичный (путь к нему указывается в `terraform.tfvars`).
+
+Проверьте:
+```bash
+cat ~/.ssh/media-library-key.pub
 ```
 
 ---
 
-## Развёртывание в Yandex Cloud
-
-### 1. Подготовка
+### 5. Клонирование репозитория
 
 ```bash
-# Авторизация в Yandex Cloud
-yc login
-yc config set folder-id <your-folder-id>
-
-# Сгенерировать SSH-ключ, если ещё нет
-ssh-keygen -t ed25519 -f ~/.ssh/media-library-key -C "media-library"
+git clone <url-репозитория>
+cd media-library
 ```
 
-### 2. Настройка переменных
+Убедитесь, что в репозитории нет секретов и файлов состояния:
+```bash
+ls -la terraform/
+# не должно быть terraform.tfvars, *.tfstate, .terraform/
+```
 
-Создай `terraform/terraform.tfvars` (не коммитится в git):
+Файл `terraform/.terraform.lock.hcl` **должен быть в репозитории** — он фиксирует версии провайдеров.
+
+---
+
+### 6. Переменные Terraform
+
+Создайте `terraform/terraform.tfvars` (он в `.gitignore`, в репозиторий не попадёт):
 
 ```hcl
 folder_id           = "b1gxxxxxxxxxxxxxxxxx"
@@ -100,36 +265,118 @@ ssh_public_key_path = "/home/<user>/.ssh/media-library-key.pub"
 bucket_name         = "media-library-<уникальный-суффикс>"
 ```
 
-> **Имя бакета должно быть глобально уникальным** — добавь к имени случайный суффикс.
+Где:
+- `folder_id` — вывод `yc config get folder-id`;
+- `ssh_public_key_path` — абсолютный путь к `.pub`-файлу (в WSL это может быть `/home/<user>/.ssh/...`, а не `/mnt/c/...`);
+- `bucket_name` — глобально уникальное имя бакета (только строчные латинские буквы, цифры и дефисы, 3–63 символа).
 
-### 3. Применение
+> Не коммитьте `terraform.tfvars`: там путь к ключу и ID каталога.
+
+---
+
+### 7. Сборка Serverless-функции
+
+```bash
+cd cloud-function
+bash build.sh
+cd ..
+```
+
+Скрипт:
+- установит `boto3==1.34.144` и `Pillow==10.4.0` под платформу `manylinux2014_x86_64`, Python 3.11;
+- скопирует `handler.py`;
+- очистит лишние файлы;
+- упакует `function.zip`.
+
+Проверьте, что архив создан:
+```bash
+ls -lh cloud-function/function.zip
+```
+
+> Если `build.sh` ругается на отсутствие `pip` или `zip` — вернитесь к шагу 2.
+
+---
+
+### 8. Инициализация и применение Terraform
 
 ```bash
 cd terraform
+export YC_TOKEN=$(yc iam create-token)   # обновите токен, если прошло >12 часов
+
 terraform init
 terraform validate
 terraform plan
 terraform apply -auto-approve
 ```
 
-Terraform создаст:
+**Что создаст Terraform:**
 - VPC-сеть `media-library-network` и подсеть `10.10.0.0/24`;
-- Две security-группы: для ALB (входящий HTTP 80) и для ВМ (HTTP только из подсети ALB + SSH);
-- IAM-сервисные аккаунты (`vm_sa`, `function_sa`, `trigger_sa`) с ролями;
-- Object Storage бакет с публичным чтением и CORS;
-- ВМ `media-library-vm` (Ubuntu 24.04, 2 vCPU × 20%, 2 ГБ RAM, 10 ГБ SSD, preemptible);
-- ALB с target-группой и HTTP-роутером;
-- Cloud Function `media-library-thumbnail-handler` и триггер на `posters/`.
+- security-группы `media-library-alb-sg` (вход 80 из интернета) и `media-library-vm-sg` (вход 80 только из подсети ALB + healthchecks, SSH 22);
+- сервисные аккаунты `vm_sa`, `function_sa`, `trigger_sa` и статические S3-ключи для них;
+- IAM-роли: `monitoring.editor`, `storage.editor`, `serverless.functions.invoker`;
+- бакет с публичным чтением (`anonymous_access_flags.read = true`) и CORS;
+- объекты в бакете: `index.html` (отрендеренный), `style.css`, `app.js`, `function.zip`, постеры `poster1.jpg`, `poster2.jpg` (если лежат в `frontend/`);
+- ВМ `media-library-vm` (Ubuntu 24.04, 2 vCPU × 20%, 2 ГБ RAM, 10 ГБ SSD, preemptible), cloud-init разворачивает nginx + gunicorn + Flask;
+- ALB `media-library-alb` с target-группой и healthcheck на `/health`;
+- Cloud Function `media-library-thumbnail-handler` и триггер `media-library-poster-trigger` на `posters/`;
+- API Gateway `media-proxy`, если соответствующий ресурс добавлен в `main.tf` (IP ALB подставляется автоматически).
 
-### 4. Открыть приложение
+Процесс может занять 5–10 минут (дольше всего создаются ВМ и ALB).
+
+---
+
+### 9. Получение адресов
 
 ```bash
-terraform output alb_url
-# http://<alb-public-ip>/
+terraform output api_gateway_url     # URL приложения через API Gateway (рекомендуется для доступа)
+terraform output alb_url             # прямой адрес ALB
+terraform output alb_public_ip
+terraform output vm_public_ip        # для SSH
+terraform output bucket_url
 ```
 
-Первый ответ может занять ~30 секунд, пока ВМ полностью инициализируется
-(cloud-init ставит пакеты, поднимает gunicorn и nginx).
+> Если ресурс `yandex_api_gateway` ещё не добавлен в `main.tf`, используйте URL API Gateway, созданный вручную, и убедитесь, что в его спецификации указан актуальный `alb_public_ip`.
+
+---
+
+### 10. Проверка после деплоя
+
+**1. Healthcheck через API Gateway:**
+```bash
+curl https://<api-gateway-domain>/health
+# {"status":"ok"}
+```
+
+**2. Healthcheck через ALB напрямую (если доступен из вашей сети):**
+```bash
+curl $(terraform output -raw alb_url)health
+```
+
+**3. Статус target-группы в консоли:**
+Yandex Cloud → Application Load Balancer → Target groups → `media-library-vm-target-group` → статус **HEALTHY**.
+
+**4. Открытие приложения:**
+Откройте URL API Gateway в браузере → зарегистрируйтесь → создайте запись с постером → выберите область кадрирования → сохраните → через 4–6 секунд появится превью 300×300 с бейджем `SF 300x300`.
+
+**5. Проверка бакета:**
+```bash
+yc storage s3api list-objects --bucket <bucket_name> --prefix "posters/"
+yc storage s3api list-objects --bucket <bucket_name> --prefix "crops/"
+yc storage s3api list-objects --bucket <bucket_name> --prefix "thumbnails/"
+yc storage s3api list-objects --bucket <bucket_name> --prefix "meta/"
+```
+
+---
+
+### 11. Если что-то пошло не так
+
+- **`Error: one of 'token' or 'service_account_key_file' should be specified`** — не установлен `YC_TOKEN`. Выполните `export YC_TOKEN=$(yc iam create-token)` и повторите.
+- **Ошибка аутентификации в `yc`** — повторите `yc init` или `yc login`.
+- **`function returned an inconsistent result` (filesha256)** — не используйте `filesha256` для `function.zip` на этапе `plan`; в текущей конфигурации `sha_256` в `yandex_function` не задаётся, а сборка выполняется через `null_resource.build_function`.
+- **502 от API Gateway** — в спецификации указан старый IP ALB. Сравните с `terraform output alb_public_ip` и обновите (или добавьте API Gateway в Terraform).
+- **401 на `/api/items`** — API Gateway не пробрасывает `Cookie`. В спецификации должны быть параметры `Cookie` и `Content-Type` и соответствующие `headers` в `x-yc-apigateway-integration`.
+- **Превью без бейджа `SF 300x300`** — в облаке старая функция. Пересоберите `function.zip` (`bash build.sh`) и примените Terraform с `-replace=yandex_storage_object.function_zip -replace=yandex_function.thumbnail_handler`.
+- **Кадрирование не применяется** — на ВМ старый `app.py` (не сохраняет `crops/...json`). Обновите ВМ: `terraform apply -replace=yandex_compute_instance.vm -auto-approve`.
 
 ---
 
@@ -150,22 +397,41 @@ python app.py
 # http://127.0.0.1:5000/health
 ```
 
-> Для локальной загрузки постеров нужны рабочие ключи статического доступа к бакету.
-> Если их нет — можно отключить загрузку, закомментировав вызов `get_s3_client()` в `/api/upload-poster`.
-
 ---
 
-## Пересборка Serverless-функции
+## Мониторинг в Monium
 
-После изменения `cloud-function/handler.py`:
+### Метрики
+
+ALB автоматически отправляет метрики в Monium:
+- `load_balancer.requests_count_per_second` (RPS);
+- `load_balancer.requests_latency_milliseconds` (время ответа);
+- `load_balancer.requests_count_per_second` с фильтром по коду ответа (`5*` — ошибки 5xx).
+
+### Дашборд
+
+В Monium → Дашборды → Создать:
+1. График «Запросы»: метрика `load_balancer.requests_count_per_second`.
+2. График «Время ответа»: метрика `load_balancer.requests_latency_milliseconds` (avg, p95).
+3. График «Ошибки 5xx»: `load_balancer.requests_count_per_second`, фильтр `code="5*"`.
+
+### Алерт и уведомление
+
+1. «Алерты и SLO» → «Способы уведомления» → Создать → Email (аккаунт Yandex Cloud).
+2. «Алерты» → «Создать алерт» → «Пользовательский».
+3. Условие: метрика `load_balancer.requests_count_per_second`, фильтр `code="5*"`, агрегация `sum`, порог `> 0` за `5m`.
+4. Severity: Critical. Привязать канал уведомлений.
+
+### Тестовая проверка алерта
 
 ```bash
-cd cloud-function
-bash build.sh
+ssh vmadmin@$(terraform output -raw vm_public_ip)
+sudo systemctl stop media-backend
+# Через несколько запросов к /api/items ALB вернёт 502/503 — алерт сработает.
+sudo systemctl start media-backend
 ```
 
-Terraform сам пересоберёт `function.zip` при следующем `apply` (через
-`null_resource.build_function`), потому что триггеры завязаны на хеши файлов.
+После этого требование по мониторингу выполнено: дашборд показывает запросы, задержку и 5xx, алерт приходит на почту.
 
 ---
 
@@ -176,101 +442,5 @@ cd terraform
 terraform destroy -auto-approve
 ```
 
-Бакет с `force_destroy = true` — все объекты удалятся автоматически.
-Если ВМ защищена от удаления в консоли — сними защиту вручную.
-
----
-
-## Что показать на защите (чек-лист по требованиям)
-
-### 01. CRUD
-
-- Открыть `terraform output alb_url`.
-- Зарегистрироваться → войти.
-- **Create**: добавить запись с постером → она появилась в каталоге.
-- **Read**: нажать «Изменить» — форма заполнена текущими данными.
-- **Update**: поменять одно поле (например, рейтинг) → сохранить → карточка обновилась.
-- **Delete**: нажать «Удалить» → запись исчезла, после перезагрузки страницы не появилась.
-- **Персистентность**: перезагрузить страницу — записи на месте (SQLite в `/opt/media-backend/data/media.db`).
-
-### 02. Стек и запуск
-
-- Показать `requirements.txt` (backend + cloud-function) и раздел README «Стек и версии».
-- Показать команды `terraform init / plan / apply` — этого достаточно для воспроизведения с нуля.
-
-### 03. Статика в Object Storage
-
-- В DevTools → Network показать запросы:
-  - `index.html` (выдаётся через nginx-прокси из бакета при заходе на `/`);
-  - `style.css` → `storage.yandexcloud.net/media-library-.../style.css`, MIME `text/css`;
-  - `app.js` → `storage.yandexcloud.net/media-library-.../app.js`, MIME `application/javascript`;
-  - постер пользователя → `storage.yandexcloud.net/media-library-.../posters/<uid>/<uuid>.jpg`, MIME `image/jpeg`.
-- В консоли Object Storage открыть бакет и показать объекты `style.css`, `app.js`, `index.html`, `posters/...` с корректными Content-Type.
-
-### 04. ALB
-
-- Открыть `terraform output alb_url` — приложение работает.
-- В консоли ALB → Target group `media-library-vm-target-group` → статус **HEALTHY**.
-- Показать healthcheck: `curl http://<alb-ip>/health` → `{"status":"ok"}`.
-- В логах ALB / метриках видно распределение запросов.
-
-### 05. Terraform
-
-- `terraform validate` — без ошибок.
-- `terraform plan` — «No changes» после применения.
-- В репозитории нет `terraform.tfvars`, `*.tfstate*`, `.terraform/` — показать `.gitignore`.
-- Показать `main.tf`: провайдеры, переменные через `var.*`, секреты через `random_password` (не в репо), ключи S3-доступа создаются провайдером, а не хардкодятся.
-
-### 06. VPC
-
-- Показать подсеть `media-library-subnet` (`10.10.0.0/24`).
-- Показать две security-группы:
-  - **`media-library-alb-sg`**: ingress 80 из `0.0.0.0/0` + healthchecks; egress всё.
-  - **`media-library-vm-sg`**: ingress 80 только из `10.10.0.0/24` + healthchecks; ingress 22 из `0.0.0.0/0` (SSH для отладки); egress всё.
-- Объяснить маршрут запроса: клиент → `ALB public IP:80` → security group ALB → target group → ВМ `10.10.0.x:80` → nginx → gunicorn `127.0.0.1:5000`.
-- Ресурсы, недоступные напрямую из интернета: gunicorn (только loopback), SQLite (файл в ВМ), сама ВМ без ALB (порт 80 закрыт снаружи, кроме SSH).
-
-### 07. Serverless
-
-- Загрузить постер через форму → в Object Storage появляется:
-  - `posters/<uid>/<uuid>.jpg` — оригинал;
-  - `thumbnails/<uid>/<uuid>.jpg` — квадратное превью 300×300 (обрезка по центру);
-  - `meta/<uid>/<uuid>.json` — метаданные обработки.
-- В карточке записи нажать «Проверить превью» → статус меняется на `Serverless: processed`, в правом `.poster-box` появляется квадратное превью с плашкой «превью», в левом — оригинал с плашкой «оригинал».
-- Показать в консоли Cloud Function логи: `{"processed": "posters/1/abc.jpg", "thumb": "thumbnails/1/abc.jpg", ...}`.
-- Показать триггер `media-library-poster-trigger` в консоли: prefix `posters/`, create=true.
-
-### 08. Monium
-
-- Открыть дашборд в Monium с метриками: RPS к `/api/items`, время ответа, количество 5xx.
-- Показать алерт на 5xx: если сымитировать ошибку (например, временно остановить gunicorn `systemctl stop media-backend`), через несколько минут придёт уведомление.
-
----
-
-## Полезные команды
-
-```bash
-# Логи бэкенда на ВМ
-ssh vmadmin@$(terraform output -raw vm_public_ip) 'journalctl -u media-backend -n 50 --no-pager'
-
-# Логи nginx
-ssh vmadmin@$(terraform output -raw vm_public_ip) 'sudo journalctl -u nginx -n 50 --no-pager'
-
-# Содержимое SQLite
-ssh vmadmin@$(terraform output -raw vm_public_ip) 'sqlite3 /opt/media-backend/data/media.db "SELECT id, user_id, title FROM items;"'
-
-# Список объектов в бакете
-yc storage s3api list-objects --bucket $(terraform output -raw bucket_url | awk -F/ '{print $NF}')
-
-# Логи Cloud Function
-yc serverless function logs media-library-thumbnail-handler --since 1h
-```
-
----
-
-## Известные ограничения (для учебного проекта)
-
-- SQLite в файле — не для продакшена; но полностью закрывает требование «данные сохраняются между запросами».
-- CORS на бакете открыт на `*` — для учебного стенда; в проде ограничить доменом ALB.
-- `ssh_public_key_path` и `terraform.tfvars` не должны попадать в git.
-- Legacy-постеры `poster1.jpg` / `poster2.jpg` кладутся в корень бакета для совместимости; новые постеры идут строго в `posters/<uid>/`.
+> Бакет с `force_destroy = true` удаляется вместе с объектами.
+> API Gateway, если он описан в Terraform, удаляется тоже; если создан вручную — остаётся.

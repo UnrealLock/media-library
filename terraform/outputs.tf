@@ -37,3 +37,8 @@ output "function_trigger_name" {
   description = "Имя триггера Object Storage → Cloud Function"
   value       = yandex_function_trigger.poster_upload.name
 }
+
+output "api_gateway_url" {
+  description = "URL приложения через API Gateway"
+  value       = "https://${yandex_api_gateway.media_proxy.domain}"
+}

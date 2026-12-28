@@ -451,3 +451,133 @@ resource "yandex_function_trigger" "poster_upload" {
     yandex_resourcemanager_folder_iam_member.trigger_sa_invoker,
   ]
 }
+
+resource "yandex_api_gateway" "media_proxy" {
+  name        = "media-proxy"
+  description = "API Gateway for media library"
+  folder_id   = var.folder_id
+
+  spec = <<-EOF
+    openapi: 3.0.0
+    info:
+      title: media-proxy
+      version: 1.0.0
+    paths:
+      /:
+        x-yc-apigateway-any-method:
+          parameters:
+            - name: Cookie
+              in: header
+              required: false
+              schema:
+                type: string
+            - name: Content-Type
+              in: header
+              required: false
+              schema:
+                type: string
+          x-yc-apigateway-integration:
+            type: http
+            url: http://${yandex_alb_load_balancer.alb.listener[0].endpoint[0].address[0].external_ipv4_address[0].address}
+            headers:
+              Cookie: '{Cookie}'
+              Content-Type: '{Content-Type}'
+      /{proxy+}:
+        x-yc-apigateway-any-method:
+          parameters:
+            - name: proxy
+              in: path
+              required: false
+              schema:
+                type: string
+            - name: Cookie
+              in: header
+              required: false
+              schema:
+                type: string
+            - name: Content-Type
+              in: header
+              required: false
+              schema:
+                type: string
+          x-yc-apigateway-integration:
+            type: http
+            url: http://${yandex_alb_load_balancer.alb.listener[0].endpoint[0].address[0].external_ipv4_address[0].address}/{proxy}
+            headers:
+              Cookie: '{Cookie}'
+              Content-Type: '{Content-Type}'
+  EOF
+}
+
+resource "yandex_monitoring_dashboard" "media_library" {
+  name        = "media-library-dashboard"
+  description = "ALB metrics: RPS, latency, 5xx"
+  title       = "Media Library"
+  folder_id   = var.folder_id
+
+  widgets {
+    text {
+      text = "Media Library — ALB Metrics"
+    }
+    position {
+      h = 1
+      w = 12
+      x = 0
+      y = 0
+    }
+  }
+
+  widgets {
+    chart {
+      title    = "Запросы (RPS)"
+      chart_id = "rps"
+      queries {
+        target {
+          query = "{project = \"folder__${var.folder_id}\", cluster = \"default\", service = \"__application-load-balancer__\", name = \"load_balancer.requests_count_per_second\"}"
+        }
+      }
+    }
+    position {
+      h = 6
+      w = 6
+      x = 0
+      y = 1
+    }
+  }
+
+  widgets {
+    chart {
+      title    = "Время ответа (ms)"
+      chart_id = "latency"
+      queries {
+        target {
+          query = "{project = \"folder__${var.folder_id}\", cluster = \"default\", service = \"__application-load-balancer__\", name = \"load_balancer.requests_latency_milliseconds\"}"
+        }
+      }
+    }
+    position {
+      h = 6
+      w = 6
+      x = 6
+      y = 1
+    }
+  }
+
+  widgets {
+    chart {
+      title    = "Ошибки 5xx"
+      chart_id = "errors5xx"
+      queries {
+        target {
+          query = "{project = \"folder__${var.folder_id}\", cluster = \"default\", service = \"__application-load-balancer__\", name = \"load_balancer.requests_count_per_second\", code = \"5*\"}"
+        }
+      }
+    }
+    position {
+      h = 6
+      w = 6
+      x = 0
+      y = 7
+    }
+  }
+}
