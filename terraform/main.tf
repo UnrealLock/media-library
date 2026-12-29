@@ -34,6 +34,10 @@ locals {
     "__BUCKET_URL__",
     local.bucket_url
   )
+
+  # PostgreSQL connection string
+  pg_fqdn      = yandex_mdb_postgresql_cluster.media_db.host[0].fqdn
+  database_url = "postgresql://media_user:${random_password.pg_password.result}@${local.pg_fqdn}:6432/media_db"
 }
 
 data "yandex_compute_image" "ubuntu" {
@@ -42,6 +46,11 @@ data "yandex_compute_image" "ubuntu" {
 
 resource "random_password" "flask_secret" {
   length  = 48
+  special = false
+}
+
+resource "random_password" "pg_password" {
+  length  = 24
   special = false
 }
 
@@ -108,6 +117,24 @@ resource "yandex_vpc_security_group" "vm_sg" {
   }
 }
 
+resource "yandex_vpc_security_group" "pg_sg" {
+  name       = "media-library-pg-sg"
+  network_id = yandex_vpc_network.network.id
+
+  ingress {
+    protocol       = "TCP"
+    description    = "PostgreSQL from VM subnet"
+    port           = 6432
+    v4_cidr_blocks = ["10.10.0.0/24"]
+  }
+
+  egress {
+    protocol       = "ANY"
+    description    = "All egress"
+    v4_cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
 # ---------- IAM ----------
 
 resource "yandex_iam_service_account" "vm_sa" {
@@ -120,7 +147,6 @@ resource "yandex_resourcemanager_folder_iam_member" "vm_sa_monitoring" {
   member    = "serviceAccount:${yandex_iam_service_account.vm_sa.id}"
 }
 
-# Права на запись/чтение в Object Storage — для загрузки постеров из бэкенда
 resource "yandex_resourcemanager_folder_iam_member" "vm_sa_storage" {
   folder_id = var.folder_id
   role      = "storage.editor"
@@ -159,6 +185,43 @@ resource "yandex_resourcemanager_folder_iam_member" "trigger_sa_invoker" {
   member    = "serviceAccount:${yandex_iam_service_account.trigger_sa.id}"
 }
 
+# ---------- Managed PostgreSQL ----------
+
+resource "yandex_mdb_postgresql_cluster" "media_db" {
+  name        = "media-library-pg"
+  environment = "PRESTABLE"
+  network_id  = yandex_vpc_network.network.id
+
+  security_group_ids = [yandex_vpc_security_group.pg_sg.id]
+  deletion_protection = false
+
+  config {
+    version = 15
+    resources {
+      resource_preset_id = "s2.micro"
+      disk_type_id       = "network-ssd"
+      disk_size          = 16
+    }
+  }
+
+  host {
+    zone      = var.zone
+    subnet_id = yandex_vpc_subnet.subnet.id
+  }
+}
+
+resource "yandex_mdb_postgresql_user" "media_user" {
+  cluster_id = yandex_mdb_postgresql_cluster.media_db.id
+  name       = "media_user"
+  password   = random_password.pg_password.result
+}
+
+resource "yandex_mdb_postgresql_database" "media_db" {
+  cluster_id = yandex_mdb_postgresql_cluster.media_db.id
+  name       = "media_db"
+  owner      = yandex_mdb_postgresql_user.media_user.name
+}
+
 # ---------- Object Storage ----------
 
 resource "yandex_storage_bucket" "static" {
@@ -171,9 +234,8 @@ resource "yandex_storage_bucket" "static" {
     list = false
   }
 
-  # CORS: разрешаем браузеру читать объекты бакета с домена приложения
   cors_rule {
-    allowed_origins = ["*"] # для учебного стенда; в проде указать домен ALB
+    allowed_origins = ["*"]
     allowed_methods = ["GET", "HEAD"]
     allowed_headers = ["*"]
     expose_headers  = ["ETag", "Content-Length", "Content-Type"]
@@ -209,7 +271,6 @@ resource "yandex_storage_object" "app_js" {
   content_type = "application/javascript; charset=utf-8"
 }
 
-# Legacy-постеры в корне бакета (для совместимости; новые постеры идут в posters/)
 resource "yandex_storage_object" "poster1" {
   count        = fileexists("${path.module}/../frontend/poster1.jpg") ? 1 : 0
   bucket       = yandex_storage_bucket.static.id
@@ -235,7 +296,7 @@ resource "yandex_storage_object" "function_zip" {
   depends_on = [null_resource.build_function]
 }
 
-# ---------- Compute VM ----------
+# ---------- Compute VMs (2 instances) ----------
 
 resource "yandex_compute_instance" "vm" {
   name        = "media-library-vm"
@@ -272,6 +333,7 @@ resource "yandex_compute_instance" "vm" {
       aws_access_key_id     = yandex_iam_service_account_static_access_key.vm_sa_key.access_key
       aws_secret_access_key = yandex_iam_service_account_static_access_key.vm_sa_key.secret_key
       flask_secret_key      = random_password.flask_secret.result
+      database_url          = local.database_url
     })
   }
 
@@ -281,8 +343,63 @@ resource "yandex_compute_instance" "vm" {
     preemptible = true
   }
 
-  # Гарантируем, что права на Object Storage выданы до старта ВМ
-  depends_on = [yandex_resourcemanager_folder_iam_member.vm_sa_storage]
+  depends_on = [
+    yandex_resourcemanager_folder_iam_member.vm_sa_storage,
+    yandex_mdb_postgresql_database.media_db,
+    yandex_mdb_postgresql_user.media_user,
+  ]
+}
+
+resource "yandex_compute_instance" "vm2" {
+  name        = "media-library-vm-2"
+  hostname    = "media-library-vm-2"
+  platform_id = "standard-v3"
+  zone        = var.zone
+
+  resources {
+    cores         = 2
+    memory        = 2
+    core_fraction = 20
+  }
+
+  boot_disk {
+    initialize_params {
+      image_id = data.yandex_compute_image.ubuntu.id
+      size     = 10
+      type     = "network-ssd"
+    }
+  }
+
+  network_interface {
+    subnet_id          = yandex_vpc_subnet.subnet.id
+    nat                = true
+    security_group_ids = [yandex_vpc_security_group.vm_sg.id]
+  }
+
+  metadata = {
+    ssh-keys = "vmadmin:${local.ssh_public_key_clean}"
+    user-data = templatefile("${path.module}/cloud-init.yaml.tftpl", {
+      ssh_public_key        = local.ssh_public_key_clean
+      bucket_name           = var.bucket_name
+      app_py_base64         = local.app_py_base64
+      aws_access_key_id     = yandex_iam_service_account_static_access_key.vm_sa_key.access_key
+      aws_secret_access_key = yandex_iam_service_account_static_access_key.vm_sa_key.secret_key
+      flask_secret_key      = random_password.flask_secret.result
+      database_url          = local.database_url
+    })
+  }
+
+  service_account_id = yandex_iam_service_account.vm_sa.id
+
+  scheduling_policy {
+    preemptible = true
+  }
+
+  depends_on = [
+    yandex_resourcemanager_folder_iam_member.vm_sa_storage,
+    yandex_mdb_postgresql_database.media_db,
+    yandex_mdb_postgresql_user.media_user,
+  ]
 }
 
 # ---------- ALB ----------
@@ -293,6 +410,11 @@ resource "yandex_alb_target_group" "vm_group" {
   target {
     subnet_id  = yandex_vpc_subnet.subnet.id
     ip_address = yandex_compute_instance.vm.network_interface[0].ip_address
+  }
+
+  target {
+    subnet_id  = yandex_vpc_subnet.subnet.id
+    ip_address = yandex_compute_instance.vm2.network_interface[0].ip_address
   }
 }
 
@@ -386,12 +508,6 @@ resource "null_resource" "build_function" {
   }
 }
 
-# resource "terraform_data" "function_hash" {
-#   input = filesha256("${path.module}/../cloud-function/function.zip")
-#
-# depends_on = [null_resource.build_function]
-#}
-
 resource "yandex_function" "thumbnail_handler" {
   name               = "media-library-thumbnail-handler"
   description        = "Generates square thumbnails and metadata for user posters"
@@ -411,7 +527,6 @@ resource "yandex_function" "thumbnail_handler" {
   package {
     bucket_name = yandex_storage_bucket.static.id
     object_name = yandex_storage_object.function_zip.key
-    # sha_256     = terraform_data.function_hash.output
   }
 
   depends_on = [
@@ -443,6 +558,8 @@ resource "yandex_function_trigger" "poster_upload" {
     yandex_resourcemanager_folder_iam_member.trigger_sa_invoker,
   ]
 }
+
+# ---------- API Gateway ----------
 
 resource "yandex_api_gateway" "media_proxy" {
   name        = "media-proxy"
@@ -500,6 +617,8 @@ resource "yandex_api_gateway" "media_proxy" {
               Content-Type: '{Content-Type}'
   EOF
 }
+
+# ---------- Monium dashboard ----------
 
 resource "yandex_monitoring_dashboard" "media_library" {
   name        = "media-library-dashboard"

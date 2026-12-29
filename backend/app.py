@@ -1,6 +1,6 @@
 import os
 import json
-import sqlite3
+import time
 import urllib.request
 import urllib.error
 import uuid
@@ -9,6 +9,9 @@ from functools import wraps
 
 import boto3
 from botocore.client import Config
+import psycopg2
+import psycopg2.errors
+from psycopg2.extras import RealDictCursor
 from flask import Flask, request, jsonify, session
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -22,8 +25,7 @@ app.config["MAX_CONTENT_LENGTH"] = 3 * 1024 * 1024
 
 CORS(app, supports_credentials=True)
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "data", "media.db"))
+DATABASE_URL = os.environ.get("DATABASE_URL")
 BUCKET_NAME = os.environ.get("BUCKET_NAME", "media-library-bucket")
 S3_ENDPOINT = "https://storage.yandexcloud.net"
 
@@ -52,46 +54,58 @@ def get_json_body():
 
 
 def get_db():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is not set")
+    return psycopg2.connect(DATABASE_URL)
+
+
+def get_cursor(conn):
+    return conn.cursor(cursor_factory=RealDictCursor)
 
 
 def init_db():
-    conn = get_db()
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL UNIQUE,
-            password_hash TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS items (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER REFERENCES users(id),
-            title TEXT NOT NULL,
-            category TEXT NOT NULL,
-            rating REAL DEFAULT 0,
-            review TEXT DEFAULT '',
-            poster_file TEXT DEFAULT '',
-            poster_url TEXT DEFAULT '',
-            thumb_url TEXT DEFAULT '',
-            processing_status TEXT DEFAULT 'pending',
-            created_at TEXT NOT NULL
-        )
-        """
-    )
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(items)").fetchall()]
-    if "user_id" not in cols:
-        conn.execute("ALTER TABLE items ADD COLUMN user_id INTEGER REFERENCES users(id)")
-    conn.commit()
-    conn.close()
+    """Создаёт таблицы в PostgreSQL. С retry на случай, если ВМ стартовала раньше БД."""
+    last_err = None
+    for attempt in range(10):
+        try:
+            conn = get_db()
+            cur = get_cursor(conn)
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id SERIAL PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS items (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER REFERENCES users(id),
+                    title TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    rating REAL DEFAULT 0,
+                    review TEXT DEFAULT '',
+                    poster_file TEXT DEFAULT '',
+                    poster_url TEXT DEFAULT '',
+                    thumb_url TEXT DEFAULT '',
+                    processing_status TEXT DEFAULT 'pending',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+            cur.close()
+            conn.close()
+            return
+        except Exception as e:
+            last_err = e
+            print(f"[init_db] attempt {attempt + 1}/10 failed: {e}")
+            time.sleep(3)
+    raise RuntimeError(f"Could not initialize database: {last_err}")
 
 
 def row_to_dict(row):
@@ -182,15 +196,18 @@ def register():
         return jsonify({"error": "Пароль должен быть не короче 6 символов"}), 400
 
     conn = get_db()
+    cur = get_cursor(conn)
     try:
-        conn.execute(
-            "INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)",
+        cur.execute(
+            "INSERT INTO users (username, password_hash, created_at) VALUES (%s, %s, %s)",
             (username, generate_password_hash(password), datetime.utcnow().isoformat()),
         )
         conn.commit()
-    except sqlite3.IntegrityError:
+    except psycopg2.errors.UniqueViolation:
+        conn.rollback()
         return jsonify({"error": "Пользователь с таким логином уже существует"}), 409
     finally:
+        cur.close()
         conn.close()
 
     return jsonify({"message": "Пользователь создан"}), 201
@@ -203,7 +220,10 @@ def login():
     password = data.get("password") or ""
 
     conn = get_db()
-    user = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+    cur = get_cursor(conn)
+    cur.execute("SELECT * FROM users WHERE username = %s", (username,))
+    user = cur.fetchone()
+    cur.close()
     conn.close()
 
     if not user or not check_password_hash(user["password_hash"], password):
@@ -293,10 +313,13 @@ def upload_poster():
 @login_required
 def list_items():
     conn = get_db()
-    rows = conn.execute(
-        "SELECT * FROM items WHERE user_id = ? ORDER BY id DESC",
+    cur = get_cursor(conn)
+    cur.execute(
+        "SELECT * FROM items WHERE user_id = %s ORDER BY id DESC",
         (session["user_id"],),
-    ).fetchall()
+    )
+    rows = cur.fetchall()
+    cur.close()
     conn.close()
     return jsonify([row_to_dict(r) for r in rows])
 
@@ -305,10 +328,13 @@ def list_items():
 @login_required
 def get_item(item_id):
     conn = get_db()
-    row = conn.execute(
-        "SELECT * FROM items WHERE id = ? AND user_id = ?",
+    cur = get_cursor(conn)
+    cur.execute(
+        "SELECT * FROM items WHERE id = %s AND user_id = %s",
         (item_id, session["user_id"]),
-    ).fetchone()
+    )
+    row = cur.fetchone()
+    cur.close()
     conn.close()
     if not row:
         return jsonify({"error": "Not found"}), 404
@@ -325,10 +351,12 @@ def create_item():
 
     now = datetime.utcnow().isoformat()
     conn = get_db()
-    cur = conn.execute(
+    cur = get_cursor(conn)
+    cur.execute(
         """
         INSERT INTO items (user_id, title, category, rating, review, poster_file, poster_url, thumb_url, processing_status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, '', 'pending', ?)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, '', 'pending', %s)
+        RETURNING *
         """,
         (
             session["user_id"],
@@ -341,8 +369,9 @@ def create_item():
             now,
         ),
     )
+    row = cur.fetchone()
     conn.commit()
-    row = conn.execute("SELECT * FROM items WHERE id = ?", (cur.lastrowid,)).fetchone()
+    cur.close()
     conn.close()
     return jsonify(row_to_dict(row)), 201
 
@@ -356,11 +385,14 @@ def update_item(item_id):
         return jsonify({"error": err}), 400
 
     conn = get_db()
-    row = conn.execute(
-        "SELECT * FROM items WHERE id = ? AND user_id = ?",
+    cur = get_cursor(conn)
+    cur.execute(
+        "SELECT * FROM items WHERE id = %s AND user_id = %s",
         (item_id, session["user_id"]),
-    ).fetchone()
+    )
+    row = cur.fetchone()
     if not row:
+        cur.close()
         conn.close()
         return jsonify({"error": "Not found"}), 404
 
@@ -368,11 +400,12 @@ def update_item(item_id):
     status = "pending" if poster_changed else row["processing_status"]
     thumb_url = "" if poster_changed else row["thumb_url"]
 
-    conn.execute(
+    cur.execute(
         """
         UPDATE items
-        SET title = ?, category = ?, rating = ?, review = ?, poster_file = ?, poster_url = ?, thumb_url = ?, processing_status = ?
-        WHERE id = ?
+        SET title = %s, category = %s, rating = %s, review = %s, poster_file = %s, poster_url = %s, thumb_url = %s, processing_status = %s
+        WHERE id = %s
+        RETURNING *
         """,
         (
             payload["title"],
@@ -386,8 +419,9 @@ def update_item(item_id):
             item_id,
         ),
     )
+    updated = cur.fetchone()
     conn.commit()
-    updated = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    cur.close()
     conn.close()
     return jsonify(row_to_dict(updated))
 
@@ -396,13 +430,16 @@ def update_item(item_id):
 @login_required
 def delete_item(item_id):
     conn = get_db()
-    cur = conn.execute(
-        "DELETE FROM items WHERE id = ? AND user_id = ?",
+    cur = get_cursor(conn)
+    cur.execute(
+        "DELETE FROM items WHERE id = %s AND user_id = %s",
         (item_id, session["user_id"]),
     )
+    deleted = cur.rowcount
     conn.commit()
+    cur.close()
     conn.close()
-    if cur.rowcount == 0:
+    if deleted == 0:
         return jsonify({"error": "Not found"}), 404
     return jsonify({"deleted": item_id}), 200
 
@@ -411,16 +448,20 @@ def delete_item(item_id):
 @login_required
 def check_thumb(item_id):
     conn = get_db()
-    row = conn.execute(
-        "SELECT * FROM items WHERE id = ? AND user_id = ?",
+    cur = get_cursor(conn)
+    cur.execute(
+        "SELECT * FROM items WHERE id = %s AND user_id = %s",
         (item_id, session["user_id"]),
-    ).fetchone()
+    )
+    row = cur.fetchone()
     if not row:
+        cur.close()
         conn.close()
         return jsonify({"error": "Not found"}), 404
 
     thumb_key = compute_thumb_key(row["poster_file"])
     if not thumb_key:
+        cur.close()
         conn.close()
         return jsonify({"error": "У записи нет постера"}), 400
 
@@ -435,13 +476,15 @@ def check_thumb(item_id):
         exists = False
 
     if exists:
-        conn.execute(
-            "UPDATE items SET thumb_url = ?, processing_status = 'processed' WHERE id = ?",
+        cur.execute(
+            "UPDATE items SET thumb_url = %s, processing_status = 'processed' WHERE id = %s",
             (thumb_url, item_id),
         )
         conn.commit()
 
-    updated = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    cur.execute("SELECT * FROM items WHERE id = %s", (item_id,))
+    updated = cur.fetchone()
+    cur.close()
     conn.close()
     return jsonify({
         "item": row_to_dict(updated),
