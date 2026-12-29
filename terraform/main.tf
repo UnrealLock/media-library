@@ -69,14 +69,6 @@ resource "yandex_vpc_security_group" "alb_sg" {
     v4_cidr_blocks = ["0.0.0.0/0"]
   }
 
-  ingress {
-    protocol          = "TCP"
-    description       = "ALB health checks"
-    from_port         = 0
-    to_port           = 65535
-    predefined_target = "loadbalancer_healthchecks"
-  }
-
   egress {
     protocol       = "ANY"
     description    = "All egress"
