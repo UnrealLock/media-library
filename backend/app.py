@@ -4,6 +4,7 @@ import time
 import urllib.request
 import urllib.error
 import uuid
+import socket
 from datetime import datetime
 from functools import wraps
 
@@ -17,6 +18,12 @@ from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
+
+@app.after_request
+def add_backend_header(response):
+    response.headers["X-Backend-Host"] = socket.gethostname()
+    return response
+
 app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-key-change-in-production")
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_HTTPONLY"] = True
@@ -491,7 +498,6 @@ def check_thumb(item_id):
         "thumb_exists": exists,
         "message": "Превью готово (Serverless)" if exists else "Превью ещё не готово",
     })
-
 
 init_db()
 
